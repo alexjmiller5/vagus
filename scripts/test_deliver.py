@@ -119,6 +119,19 @@ esac
         send.assert_called_once()
         self.assertEqual((self.jobs()[0]["phase"], self.runs()), ("queued", []))
 
+    def test_a_conversation_closed_mid_turn_reopens(self):
+        (self.state / "rex").mkdir(parents=True)
+        aw.write_record(aw.rex_turn_path(BLOCK), {"session": SESSION, "state": "busy", "at": 1})
+        self.send()
+        self.assertEqual(self.jobs()[0]["rex_block"], BLOCK)
+        for running in (True, None):
+            with patch.object(aw, "claude_running", return_value=running):
+                self.step()
+            self.assertEqual((self.jobs()[0]["phase"], self.runs()), ("ready", []))
+        self.step()
+        self.assertEqual(self.jobs()[0]["phase"], "queued")
+        self.assertIn(SESSION, self.runs())
+
     def test_unsent_messages_with_one_key_collapse(self):
         self.assertIn("saved", self.send())
         self.assertIn("reused", self.send())

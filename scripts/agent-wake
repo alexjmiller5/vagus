@@ -1445,6 +1445,8 @@ def send_saved(job):
             return "queued", None, None
         return "uncertain", "Pi inbox reply did not confirm acceptance", None
     result = deliver(job, text, lambda _: None, attempts=1)
+    if result == "blocked" and job["trigger"] == MESSAGE and claude_running(job["agent_session"]) is False:
+        result = "pane-gone"  # A tab closed mid-turn leaves its turn record busy forever.
     if result in ("pane-gone", "pane-changed"):
         # Two processes on one conversation would fork it: reopen only on proof that it is closed.
         if job["trigger"] != MESSAGE or claude_running(job["agent_session"]) is not False:
