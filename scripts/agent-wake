@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-wake: message the calling agent when something it waits on happens.
 
-    agent-wake <trigger> [args] [--say TEXT] [--every SECONDS] [--for HOURS]
+    agent-wake <trigger> [args] [--say TEXT] [--every SECONDS] [--for HOURS] [--keep-open]
     agent-wake status [--mine] [--json]
     agent-wake doctor [--recover ID [--apply]]
     agent-wake ack ID | cancel ID | transfer ID --from-agent AGENT --from-session ID
@@ -14,6 +14,9 @@ gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
 
 The managed login worker checks saved wakes and delivers to their exact native
 conversation. Verdict waits stay open unless an explicit deadline is supplied.
+A Claude tab left waiting in Rex closes after AGENT_WAKE_CLOSE_AFTER seconds
+(900; 0 never closes) and its wake reopens the conversation where it was;
+`--keep-open` holds the tab, and so does a shell command still running in it.
 `deliver` is for other services: it sends TEXT to an existing conversation,
 reopening a closed one, and exits 4 when that conversation cannot be resumed.
 Legacy transient jobs and the session-bound disk watch retain their own lifecycle.
@@ -77,7 +80,7 @@ def canonical_trigger(name):
     return trigger_aliases().get(name, name)
 
 
-def make_job(trigger, args, *, agent_session, env, now, say=None, every=None, hours=None):
+def make_job(trigger, args, *, agent_session, env, now, say=None, every=None, hours=None, keep_open=False):
     canonical = canonical_trigger(trigger)
     if canonical not in TRIGGERS:
         raise SystemExit(f"unknown trigger {trigger!r}; one of: {', '.join(TRIGGERS)}")
@@ -88,7 +91,7 @@ def make_job(trigger, args, *, agent_session, env, now, say=None, every=None, ho
         "id": secrets.token_hex(4), "trigger": trigger, "args": args, "say": say,
         "every": every or poll, "deadline": now + 3600 * (hours or default_hours),
         "agent_session": agent_session,
-        "env": env, "armed": now,
+        "env": env, "armed": now, "keep_open": keep_open,
     }
 
 
@@ -217,25 +220,36 @@ def typed_input(vt):
     return None
 
 
-def rex_claude_send(job, text):
-    block = job["rex_block"]
+REX = ["rex", "--autostart=false", "--timeout=2s"]
+
+
+def rex_claude_idle(block, session, env):
+    """The pane's turn record while it shows this conversation between turns with an empty input box;
+    otherwise why not."""
     turn = read_record(rex_turn_path(block)) or {}
-    if turn.get("session") != job["agent_session"]:
+    if turn.get("session") != session:
         return "pane-changed" if turn else "pane-gone"
     if turn.get("state") != "idle":
         return "blocked"
-    rex = ["rex", "--autostart=false", "--timeout=2s"]
     try:
         foreground = rex_json("block", "call", "-s", block, "-b", block, "process",
-                              env=job["env"]).get("foreground") or {}
+                              env=env).get("foreground") or {}
         if foreground.get("user_id") != os.getuid() or foreground.get("name") not in ("claude", "node"):
             return "pane-gone"
-        screen = subprocess.run(rex + ["capture", "-s", block, "-b", block, "--format=vt"], env=job["env"],
+        screen = subprocess.run(REX + ["capture", "-s", block, "-b", block, "--format=vt"], env=env,
                                 capture_output=True, text=True, errors="replace", timeout=5, check=True).stdout
     except (OSError, ValueError, subprocess.SubprocessError):
         return "pane-gone"
     if typed_input(screen) != "":
         return "blocked"  # a dialog is open or the user is mid-message: wait for the next turn end
+    return turn
+
+
+def rex_claude_send(job, text):
+    block, rex = job["rex_block"], REX
+    turn = rex_claude_idle(block, job["agent_session"], job["env"])
+    if isinstance(turn, str):
+        return turn
     with store_lock():
         write_record(rex_turn_path(block), turn | {"state": "busy", "at": time.time()})
     for argv in (["send", "-s", block, "-b", block, text], ["send-key", "-s", block, "-b", block, "enter"]):
@@ -264,6 +278,28 @@ def claude_running(session):
     return False
 
 
+def claude_session(session):
+    """The live Claude process holding this conversation: its pid, launch folder and whether one of
+    its shell commands is still running. None when it is closed or cannot be read."""
+    try:
+        for path in (p for home in claude_homes() for p in (home / "sessions").glob("*.json")):
+            row = read_record(path)
+            if row and row.get("sessionId") == session and Path(row.get("cwd") or "").is_dir():
+                pid = str(int(row["pid"]))
+                table = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True,
+                                       text=True, timeout=5, check=True).stdout.splitlines()
+                rows = [line.split(None, 2) for line in table if len(line.split(None, 2)) == 3]
+                if not any(row_pid == pid and Path(command.split()[0]).name in ("claude", "node")
+                           for row_pid, _, command in rows):
+                    continue
+                # Claude runs each shell command through its saved shell snapshot.
+                background = any(parent == pid and "shell-snapshots/" in command for _, parent, command in rows)
+                return {"pid": int(pid), "cwd": row["cwd"], "background": background}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def claude_transcript(session):
     return any(True for home in claude_homes() for _ in (home / "projects").glob(f"*/{session}.jsonl"))
 
@@ -272,10 +308,14 @@ def reopen_claude(job, text):
     """Resume a closed conversation in a new Rex tab with the message as its next prompt."""
     env = os.environ | job["env"]
     name = env.get("AGENT_WAKE_REX_REOPEN_SESSION")
-    where = ["-s", rex_pending_session(name, lambda *a: rex_json(*a, env=job["env"]))] if name else []
+    origin = job.get("reopen_session")  # where agent-wake closed it, while that Rex session still exists
+    if origin and any(row["session_id"] == origin for row in rex_json("ls", "--json", env=job["env"])["sessions"]):
+        where = ["-s", origin]
+    else:
+        where = ["-s", rex_pending_session(name, lambda *a: rex_json(*a, env=job["env"]))] if name else []
     launcher = json.loads(env.get("AGENT_WAKE_CLAUDE_COMMAND") or '["claude"]')
     launcher[0] = shutil.which(launcher[0], path=env.get("PATH")) or launcher[0]
-    rex_json("run", *where, "-c", job["cwd"], "--focus=false", "--keep-open", "--shell=none", "--json",
+    rex_json("run", *where, "-c", job.get("launch_cwd") or job["cwd"], "--focus=false", "--keep-open", "--shell=none", "--json",
              "--", *launcher, "--resume", job["agent_session"], "--", text, env=job["env"])
 
 
@@ -511,7 +551,7 @@ def arm(ns):
     if ns.resume and owner["agent"] != "codex":
         raise SystemExit("--resume requires a Codex conversation")
     job = make_job(ns.trigger, ns.args, agent_session=owner["agent_session"], env=owner["env"], now=time.time(),
-                   say=ns.say, every=ns.every, hours=ns.hours)
+                   say=ns.say, every=ns.every, hours=ns.hours, keep_open=ns.keep_open)
     job.update(owner, phase="waiting", next_check=job["armed"], resume=ns.resume)
     if ns.trigger == "laptop" and not job["args"]:
         host = owner["env"].get("AGENT_WAKE_LAPTOP_HOST")
@@ -540,6 +580,9 @@ def arm(ns):
     tail = ""
     if not healthy and chosen.get("phase"):
         tail += "; worker has no recent heartbeat, run agent-wake doctor"
+    if (chosen.get("agent") == "claude" and not chosen.get("keep_open")
+            and float(os.environ.get(CLOSE_AFTER) or 900) > 0):
+        tail += "; a tab left waiting closes and reopens when this fires (--keep-open holds it)"
     print(f"{verb} {chosen['id']}: {describe(chosen)} for {target(chosen)}{tail}{note}")
 
 
@@ -1174,7 +1217,8 @@ def rex_wait_lifecycle(action, identity, block, env=None, *, remote_pid=None):
             if not destination or destination == current:
                 return
             write_record(path, {"owner": list(identity), "window": window, "origin": parked["origin"] if parked else current,
-                                "pending": destination, "pid": pid, "review": review})
+                                "pending": destination, "pid": pid, "review": review,
+                                "at": parked.get("at", time.time()) if parked else time.time()})
         else:
             destination = parked["origin"]
         try:
@@ -1189,6 +1233,43 @@ def rex_wait_lifecycle(action, identity, block, env=None, *, remote_pid=None):
             raise
         if not waiting:
             path.unlink()
+
+
+CLOSE_AFTER = "AGENT_WAKE_CLOSE_AFTER"  # seconds a waiting tab stays parked before it closes; 0 never closes
+
+
+def close_parked(now):
+    """Close each Claude tab that has waited long enough; its wake reopens the conversation.
+
+    shortcut: Claude only, Codex and Pi tabs stay parked; add them once their reopen is proven."""
+    limit = float(os.environ.get(CLOSE_AFTER) or 900)
+    if limit <= 0:
+        return
+    with rex_move_lock() as directory:
+        for path in directory.glob("block:*.json"):
+            parked = read_record(path) or {}
+            owner = tuple(parked.get("owner") or ())
+            if len(owner) != 2 or owner[0] != "claude":
+                continue
+            if "at" not in parked:
+                write_record(path, parked | {"at": now})
+                continue
+            if now - parked["at"] < limit:
+                continue
+            jobs = [(job_path, job) for job_path, job in saved_jobs(owner=owner)
+                    if (job.get("agent"), job.get("agent_session")) == owner and job.get("phase") == "waiting"]
+            if not jobs or any(job.get("keep_open") for _, job in jobs):
+                continue
+            session = claude_session(owner[1])
+            env = jobs[0][1]["env"]
+            turn = rex_claude_idle(path.stem, owner[1], env)
+            if not session or session["background"] or isinstance(turn, str) or now - turn.get("at", 0) < limit:
+                continue  # also: a reply the user just got stays on screen for the full wait
+            with store_lock():
+                for job_path, job in jobs:
+                    write_record(job_path, job | {"launch_cwd": session["cwd"], "reopen_session": parked["origin"]})
+            rex_json("block", "close", path.stem, env=env)
+            path.unlink(missing_ok=True)
 
 
 def rex_wake_changed(job, action):
@@ -1445,11 +1526,12 @@ def send_saved(job):
             return "queued", None, None
         return "uncertain", "Pi inbox reply did not confirm acceptance", None
     result = deliver(job, text, lambda _: None, attempts=1)
-    if result == "blocked" and job["trigger"] == MESSAGE and claude_running(job["agent_session"]) is False:
+    reopens = job["trigger"] == MESSAGE or bool(job.get("launch_cwd"))  # a message, or a tab agent-wake closed
+    if result == "blocked" and reopens and claude_running(job["agent_session"]) is False:
         result = "pane-gone"  # A tab closed mid-turn leaves its turn record busy forever.
     if result in ("pane-gone", "pane-changed"):
         # Two processes on one conversation would fork it: reopen only on proof that it is closed.
-        if job["trigger"] != MESSAGE or claude_running(job["agent_session"]) is not False:
+        if not reopens or claude_running(job["agent_session"]) is not False:
             return "ready", result, None
         try:
             reopen_claude(job, text)
@@ -1597,6 +1679,7 @@ def worker(once=False):
         last_sync, marks = time.time(), {}
         last_heartbeat = 0
         last_pruned = 0
+        last_closed = time.time()
         running, seen = {}, {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
             while True:
@@ -1612,6 +1695,13 @@ def worker(once=False):
                     last_pruned = now
                 if cloud():
                     last_sync = cloud_round(now, last_sync, marks, {path.stem for path in running})
+                if now - last_closed >= 60:
+                    last_closed = now
+                    try:
+                        close_parked(now)
+                    except Exception as error:  # a tab that could not be closed is tried again next minute
+                        print(f"agent-wake: could not close a waiting tab ({type(error).__name__})",
+                              file=sys.stderr, flush=True)
                 for path, future in list(running.items()):
                     if future.done():
                         del running[path]
@@ -1976,6 +2066,8 @@ def main(argv):
     p.add_argument("--every", type=float, help="seconds between checks")
     p.add_argument("--for", dest="hours", type=float, help="hours before giving up")
     p.add_argument("--resume", action="store_true", help="ask Codex to resume the exact thread after queueing")
+    p.add_argument("--keep-open", action="store_true",
+                   help="never close this conversation's tab while it waits (it has work running in it)")
     opts = p.parse_args(argv)
     for value in (opts.every, opts.hours):
         if value is not None and (not math.isfinite(value) or value <= 0):

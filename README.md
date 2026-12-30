@@ -60,6 +60,8 @@ Install Agent Wake in the agent's `PATH` and register the commands below as nati
 
 A single-pane Rex tab moves to **Verdict Review Pending** while any Verdict review is waiting. Other waits use **Agent Wake Pending**. When the last review clears, the tab moves to Agent Wake Pending if another wait remains. When all waits clear, it returns to its original session without taking focus. Messages leave the tab parked. Turn hooks retry missed moves. Split tabs and tabs manually moved to a different session stay where they are. Set `AGENT_WAKE_REX_VERDICT_SESSION` and `AGENT_WAKE_REX_SESSION` to customize the two names.
 
+A parked Claude tab closes once it has waited `AGENT_WAKE_CLOSE_AFTER` seconds (default 900; `0` never closes) since it was parked and since its last turn ended. Its wake then reopens the conversation in the Rex session it came from, in its launch folder, with the wake as the next prompt. A tab stays open while a shell command started by that Claude is still running, while a turn is running or the input box holds text, and when any of its waits was armed with `--keep-open`. A tab the user closed is never reopened by a wake. Codex and Pi tabs stay parked.
+
 Claude in Rex gets live delivery through Rex itself. Its `rex-hook claude start|stop` hooks record whether the session is between turns. When a wake fires and the session is idle with an empty input box, Agent Wake types the message into that Rex block and presses Enter. If a turn is running, a dialog is open, or the user has typed into the box, the wake is held and retried the moment the next turn ends. It never types into a block whose recorded session or foreground program differs.
 
 For Codex app-server sessions without `REX_BLOCK`, Agent Wake matches the exact thread to a single local `codex --remote unix://… resume <thread>` client and verifies its foreground process in Rex. Missing or ambiguous clients leave tabs in place. Wake delivery works independently of tab placement.
@@ -70,7 +72,8 @@ For Codex app-server sessions without `REX_BLOCK`, Agent Wake matches the exact 
 - `AGENT_WAKE_UNLOCK_CHECK` is a local command whose exit status is zero when unlocked.
 - `AGENT_WAKE_TRIGGER_ALIASES` maps legacy trigger names to canonical names as a JSON object.
 - `AGENT_WAKE_CLAUDE_COMMAND` is a JSON argument array that starts Claude when `deliver` reopens a conversation. The default is `["claude"]`.
-- `AGENT_WAKE_REX_REOPEN_SESSION` names the Rex session for reopened conversations. It is created if missing.
+- `AGENT_WAKE_REX_REOPEN_SESSION` names the Rex session for reopened conversations whose original session is unknown or gone. It is created if missing.
+- `AGENT_WAKE_CLOSE_AFTER` is how many seconds a waiting Claude tab stays parked before it closes. `0` keeps every tab open.
 - `VERDICT_URL` and `VERDICT_PROXY_HEADERS_COMMAND` configure the Verdict CLI integration.
 - `AGENT_WAKE_REX_OWNER_COMMAND` accepts a JSON argument array for a Rex disk-watch ownership adapter.
 

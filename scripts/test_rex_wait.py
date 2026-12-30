@@ -8,7 +8,7 @@ from unittest.mock import patch
 from test_agent_wake import Base, aw
 
 
-class RexWaitTests(Base):
+class RexFixture(Base):
     block = "block:11111111-1111-1111-1111-111111111111"
     window = "window:22222222-2222-2222-2222-222222222222"
     origin = "session:33333333-3333-3333-3333-333333333333"
@@ -60,6 +60,8 @@ class RexWaitTests(Base):
     def lifecycle(self, action):
         aw.rex_wait_lifecycle(action, self.identity, self.block)
 
+
+class RexWaitTests(RexFixture):
     def test_publish_messages_and_done_move_exactly_twice(self):
         (self.state / "abcd1234.json").unlink()
         self.enterContext(patch.dict(os.environ, self.env | {
@@ -243,3 +245,89 @@ class RexWaitTests(Base):
              patch.object(aw.subprocess, "check_output", side_effect=[command, self.block + "\n"]):
             aw.main(["rex-hook", "codex", "stop"])
         self.assertEqual(self.current, self.pending)
+
+
+class CloseParkedTests(RexFixture):
+    """A Claude tab that has waited long enough closes; its wake reopens the conversation."""
+    identity = ("claude", "55555555-5555-5555-5555-555555555555")
+
+    def setUp(self):
+        super().setUp()
+        self.closed = []
+        self.idle = self.enterContext(patch.object(aw, "rex_claude_idle", return_value={"state": "idle"}))
+        self.session = self.enterContext(patch.object(
+            aw, "claude_session", return_value={"pid": 123, "cwd": "/work", "background": False}))
+        self.enterContext(patch.dict(os.environ, {"AGENT_WAKE_CLOSE_AFTER": "900"}))
+        job = aw.read_record(self.state / "abcd1234.json")
+        aw.write_record(self.state / "abcd1234.json", job | {"env": {}})
+        self.lifecycle("stop")
+        self.at = aw.read_record(self.state / "rex" / f"{self.block}.json")["at"]
+
+    def rex(self, *args, env=None):
+        if args[:2] == ("block", "close"):
+            self.closed.append(args[2])
+            return {}
+        return super().rex(*args, env=env)
+
+    def parked(self):
+        return (self.state / "rex" / f"{self.block}.json").exists()
+
+    def job(self):
+        return aw.read_record(self.state / "abcd1234.json")
+
+    def test_a_long_wait_closes_the_tab_and_records_where_to_reopen(self):
+        aw.close_parked(self.at + 901)
+        self.assertEqual((self.closed, self.parked()), ([self.block], False))
+        self.assertEqual((self.job()["launch_cwd"], self.job()["reopen_session"]), ("/work", self.origin))
+
+    def test_a_short_wait_stays_open(self):
+        aw.close_parked(self.at + 899)
+        self.assertEqual((self.closed, self.parked()), ([], True))
+
+    def test_zero_keeps_every_tab_open(self):
+        with patch.dict(os.environ, {"AGENT_WAKE_CLOSE_AFTER": "0"}):
+            aw.close_parked(self.at + 99999)
+        self.assertEqual(self.closed, [])
+
+    def test_a_wake_flagged_keep_open_holds_its_tab(self):
+        aw.write_record(self.state / "abcd1234.json", self.job() | {"keep_open": True})
+        aw.close_parked(self.at + 901)
+        self.assertEqual((self.closed, self.parked()), ([], True))
+
+    def test_a_busy_or_typed_in_pane_is_left_alone(self):
+        self.idle.return_value = "blocked"
+        aw.close_parked(self.at + 901)
+        self.assertEqual(self.closed, [])
+
+    def test_a_turn_that_just_ended_restarts_the_clock(self):
+        self.idle.return_value = {"state": "idle", "at": self.at + 800}
+        aw.close_parked(self.at + 901)
+        self.assertEqual(self.closed, [])
+        aw.close_parked(self.at + 1700)
+        self.assertEqual(self.closed, [self.block])
+
+    def test_a_running_shell_command_holds_the_tab(self):
+        for session in ({"pid": 123, "cwd": "/work", "background": True}, None):
+            self.session.return_value = session
+            aw.close_parked(self.at + 901)
+            self.assertEqual(self.closed, [])
+
+    def test_only_claude_tabs_close(self):
+        path = self.state / "rex" / f"{self.block}.json"
+        aw.write_record(path, aw.read_record(path) | {"owner": ["codex", self.identity[1]]})
+        aw.write_record(self.state / "abcd1234.json", self.job() | {"agent": "codex"})
+        aw.close_parked(self.at + 901)
+        self.assertEqual(self.closed, [])
+
+    def test_a_tab_parked_before_this_existed_starts_its_clock_now(self):
+        path = self.state / "rex" / f"{self.block}.json"
+        record = aw.read_record(path)
+        del record["at"]
+        aw.write_record(path, record)
+        aw.close_parked(5000)
+        self.assertEqual((self.closed, aw.read_record(path)["at"]), ([], 5000))
+
+    def test_keep_open_is_saved_on_the_wake(self):
+        self.assertIs(aw.make_job("cmd", ["true"], agent_session="s", env={}, now=1.0)["keep_open"], False)
+        self.assertIs(aw.make_job("cmd", ["true"], agent_session="s", env={}, now=1.0, keep_open=True)["keep_open"], True)
+

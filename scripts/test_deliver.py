@@ -84,6 +84,27 @@ esac
         self.step()
         self.assertEqual((self.jobs()[0]["phase"], self.runs()), ("ready", []))
 
+    def test_a_wake_reopens_the_conversation_agent_wake_closed(self):
+        self.send()
+        ((path, job),) = aw.saved_jobs()
+        there = self.tmp / "launch"
+        there.mkdir()
+        aw.write_record(path, job | {"trigger": "cmd", "args": ["true"], "cwd": "/nowhere",
+                                     "launch_cwd": str(there), "reopen_session": "session:1"})
+        self.step()
+        self.assertEqual(self.jobs()[0]["phase"], "queued")
+        args = self.runs()
+        self.assertEqual((args[args.index("-s") + 1], args[args.index("-c") + 1]), ("session:1", str(there)))
+        self.assertIn(SESSION, args)
+
+    def test_a_reopen_whose_rex_session_is_gone_uses_the_configured_one(self):
+        self.send()
+        ((path, job),) = aw.saved_jobs()
+        aw.write_record(path, job | {"launch_cwd": str(self.tmp), "reopen_session": "session:gone"})
+        self.step()
+        args = self.runs()
+        self.assertEqual(args[args.index("-s") + 1], "session:1")
+
     def test_unknown_liveness_waits(self):
         self.send()
         with patch.object(aw, "claude_running", return_value=None):
