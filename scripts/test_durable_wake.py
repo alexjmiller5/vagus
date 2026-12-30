@@ -25,9 +25,6 @@ class DurableWakeTests(Base):
 cat "$(dirname "$0")/review.json"
 exit "$(cat "$(dirname "$0")/review-exit" 2>/dev/null || echo 0)"
 """)
-        tool(self.bin, "codex", """#!/bin/sh
-printf '%s\\n' "$*" >> "$(dirname "$0")/queue.log"
-""")
 
     def arm(self, *args):
         aw.main(["verdict", "review-42", *args])
@@ -57,9 +54,9 @@ printf '%s\\n' "$*" >> "$(dirname "$0")/queue.log"
             subprocess.run([os.sys.executable, str(self.wake), "worker", "--once"],
                            env=env, timeout=10, check=True)
         self.assertEqual(self.read(path)["phase"], "queued")
-        sent = (self.bin / "queue.log").read_text().splitlines()
+        sent = self.queued()
         self.assertEqual(len(sent), 1)
-        self.assertIn("--thread thread-for-review", sent[0])
+        self.assertIn("deliver codex thread-for-review", sent[0])
         self.assertNotIn("--resume", sent[0])
         self.assertGreaterEqual(self.read(path)["queued_at"], self.read(path)["ready_at"])
 
@@ -87,21 +84,18 @@ printf '%s\\n' "$*" >> "$(dirname "$0")/queue.log"
         aw.recover_interrupted()
         aw.advance(path, self.read(path)["armed"] + 60)
         self.assertEqual(self.read(path)["phase"], "uncertain")
-        self.assertFalse((self.bin / "queue.log").exists())
+        self.assertFalse(self.queued())
         self.assertIn("review-42", aw.resume_context(("codex", "thread-for-review")))
         self.assertEqual(aw.resume_context(("codex", "another-thread")), "")
 
     def test_resume_is_opt_in_and_records_warning_separately(self):
         self.review("done")
-        tool(self.bin, "codex", """#!/bin/sh
-echo "$*" > "$(dirname "$0")/queue.log"
-echo "warning: resume failed" >&2
-""")
+        self.answer(0, "Codex resume warning")
         path = self.arm("--resume")
         aw.advance(path, self.read(path)["armed"] + 1)
         self.assertEqual(self.read(path)["phase"], "queued")
         self.assertEqual(self.read(path)["resume_result"], "warning")
-        self.assertIn("--resume", (self.bin / "queue.log").read_text())
+        self.assertIn("--resume", self.queued()[0])
         aw.main(["ack", path.stem])
         self.assertEqual(self.read(path)["phase"], "acknowledged")
 
@@ -210,7 +204,7 @@ esac
         block = "block:01a2865d-5d6c-7cf0-9367-70d2c643da8f"
         with patch.dict(os.environ, {"AGENT_SHELL": "claude", "AGENT_OP_SESSION": "claude-own",
                                      "REX_BLOCK": block}):
-            aw.rex_claude_turn("start", "own", block)
+            self.answer(75, "Agent is busy or blocked")
             self.review("done")
             path = self.arm()
             aw.advance(path, self.read(path)["armed"] + 1)
@@ -257,20 +251,6 @@ esac
         aw.recover_interrupted()
         self.assertEqual(self.read(path)["next_check"], delayed)
 
-    def test_pi_registration_updates_only_exact_waiting_session(self):
-        with patch.dict(os.environ, {"AGENT_SHELL": "pi", "PI_SESSION_FILE": "/sessions/one.jsonl",
-                                     "REX_BLOCK": "block:own", "AGENT_WAKE_PI_SOCKET": "/tmp/old-inbox"}):
-            with patch.object(aw, "pi_request", return_value="ready"):
-                path = self.arm()
-                os.environ["PI_SESSION_FILE"] = "/sessions/other.jsonl"
-                aw.main(["verdict", "review-sibling"])
-                other = next(record for record in self.state.glob("*.json") if record != path)
-                os.environ["PI_SESSION_FILE"] = "/sessions/one.jsonl"
-                os.environ["AGENT_WAKE_PI_SOCKET"] = "/tmp/verified-new-inbox"
-                aw.main(["register-pi"])
-        self.assertEqual(self.read(path)["pi_socket"], "/tmp/verified-new-inbox")
-        self.assertEqual(self.read(other)["pi_socket"], "/tmp/old-inbox")
-
     def test_doctor_previews_legacy_recovery_before_exact_owner_applies(self):
         self.review("open")
         self.state.mkdir()
@@ -296,4 +276,4 @@ esac
         aw.main(["ack", path.stem])
         self.assertEqual(self.read(path)["phase"], "acknowledged")
         aw.advance(path, self.read(path)["armed"] + 1)
-        self.assertFalse((self.bin / "queue.log").exists())
+        self.assertFalse(self.queued())

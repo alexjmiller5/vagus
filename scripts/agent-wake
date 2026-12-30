@@ -5,21 +5,19 @@
     agent-wake status [--mine] [--json]
     agent-wake doctor [--recover ID [--apply]]
     agent-wake ack ID | cancel ID | transfer ID --from-agent AGENT --from-session ID
-    agent-wake deliver claude|codex SESSION --key KEY --say TEXT [--cwd DIR]
     agent-wake watch-disk [GiB] [--block REX_BLOCK] [--every SECONDS]
     agent-wake migrate
 
 Triggers: laptop [host] | unlock | mini-screen | disk [GB] | verdict <id> |
 gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
 
-The managed login worker checks saved wakes and delivers to their exact native
-conversation. Verdict waits stay open unless an explicit deadline is supplied.
-A Claude tab left waiting in Rex closes after AGENT_WAKE_CLOSE_AFTER seconds
-(900; 0 never closes) and its wake reopens the conversation where it was;
-`--keep-open` holds the tab, and so does a shell command still running in it.
-`deliver` is for other services: it sends TEXT to an existing conversation,
-reopening a closed one, and exits 4 when that conversation cannot be resumed.
-Legacy transient jobs and the session-bound disk watch retain their own lifecycle.
+The managed login worker checks saved wakes. A ready wake is sent with
+`axon deliver`, and `axon waiting` tells Axon what each conversation still waits
+on: Axon types into the exact native conversation, parks its Rex tab while it
+waits, closes a Claude tab left waiting and reopens the conversation when the
+wake fires. `--keep-open` holds the tab. AGENT_WAKE_AXON_COMMAND (a JSON
+argument list, default ["axon"]) names the Axon command. Verdict waits stay open
+unless an explicit deadline is supplied. Legacy transient jobs and the session-bound disk watch retain their own lifecycle.
 
 With AGENT_WAKE_URL set, managed wakes are kept by that Agent Wake service in
 place of files on this Mac: every Mac sees one list, and each Mac's worker checks
@@ -56,8 +54,7 @@ ENV_PREFIXES = ("AGENT_", "XDG_")
 VERDICT_URL = "VERDICT_URL"
 VERDICT_COMMAND = "VERDICT_PROXY_HEADERS_COMMAND"
 
-MESSAGE = "message"  # Saved by `deliver`, already ready to send; not a trigger to arm.
-CANNOT_RESUME = 4  # Exit code: the conversation has no transcript on this Mac.
+AXON = "AGENT_WAKE_AXON_COMMAND"  # JSON argument list; Axon delivers text and manages Rex tabs
 
 # name: (min args, max args, poll seconds, default hours, what it waits for)
 TRIGGERS = {
@@ -68,7 +65,6 @@ TRIGGERS = {
     "verdict": (1, 1, 5, 168, lambda a: f"Verdict review {a[0]} is done"),
     "gh-run": (2, 2, 120, 24, lambda a: f"GitHub run {a[1]} in {a[0]} finished"),
     "cmd": (1, 1, 120, 72, lambda a: f"`{a[0]}` succeeds"),
-    MESSAGE: (1, 1, 60, 72, lambda a: f"message {a[0]} is delivered"),
 }
 
 
@@ -166,181 +162,36 @@ def message(job, detail=None):
     return f"agent-wake: {describe(job)}{extra}. Continue the work that was waiting on it."
 
 
-def pi_request(path, session, **payload):
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(5)
-        try:
-            connection.connect(path)
-        except (FileNotFoundError, ConnectionRefusedError):
-            return "gone"
-        except OSError:
-            return None
-        try:
-            connection.sendall(json.dumps({"session": session, **payload}).encode())
-            connection.shutdown(socket.SHUT_WR)
-            with connection.makefile("rb") as reply:
-                return reply.readline(32).decode().strip()
-        except (OSError, UnicodeError):
-            return None
-
-
 REX_BLOCK_ID = r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-SGR = re.compile(r"\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[A-Za-z]")
 
 
-def rex_turn_path(block):
-    return STATE / "rex" / f"turn-{block}.json"
-
-
-def typed_input(vt):
-    """Text the user has typed into Claude's input box; None when no box is on screen.
-
-    Typed text renders in the default color; suggestions and placeholders are colored or dim."""
-    lines = vt.replace("\r", "").split("\n")
-    plain = [SGR.sub("", line).replace("\xa0", " ").strip() for line in lines]
-    for i in range(len(lines) - 2, 0, -1):
-        if not plain[i].startswith("\u276f"):
-            continue
-        # A named session prints its name inside the box's top rule.
-        if not (plain[i - 1][:1] in ("", "\u2500") and set(plain[i + 1]) <= {"\u2500"}):
-            return None
-        typed, styled, after = [], False, False
-        pos = 0
-        for match in SGR.finditer(lines[i] + "\x1b[0m"):
-            chunk = lines[i][pos:match.start()]
-            for ch in chunk:
-                if after and not styled and not ch.isspace():
-                    typed.append(ch)
-                after = after or ch == "\u276f"
-            if match.group(1) is not None:
-                codes = match.group(1).split(";")
-                styled = codes not in ([""], ["0"])
-            pos = match.end()
-        return "".join(typed)
-    return None
-
-
-REX = ["rex", "--autostart=false", "--timeout=2s"]
-
-
-def rex_claude_idle(block, session, env):
-    """The pane's turn record while it shows this conversation between turns with an empty input box;
-    otherwise why not."""
-    turn = read_record(rex_turn_path(block)) or {}
-    if turn.get("session") != session:
-        return "pane-changed" if turn else "pane-gone"
-    if turn.get("state") != "idle":
-        return "blocked"
-    try:
-        foreground = rex_json("block", "call", "-s", block, "-b", block, "process",
-                              env=env).get("foreground") or {}
-        if foreground.get("user_id") != os.getuid() or foreground.get("name") not in ("claude", "node"):
-            return "pane-gone"
-        screen = subprocess.run(REX + ["capture", "-s", block, "-b", block, "--format=vt"], env=env,
-                                capture_output=True, text=True, errors="replace", timeout=5, check=True).stdout
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return "pane-gone"
-    if typed_input(screen) != "":
-        return "blocked"  # a dialog is open or the user is mid-message: wait for the next turn end
-    return turn
-
-
-def rex_claude_send(job, text):
-    block, rex = job["rex_block"], REX
-    turn = rex_claude_idle(block, job["agent_session"], job["env"])
-    if isinstance(turn, str):
-        return turn
-    with store_lock():
-        write_record(rex_turn_path(block), turn | {"state": "busy", "at": time.time()})
-    for argv in (["send", "-s", block, "-b", block, text], ["send-key", "-s", block, "-b", block, "enter"]):
-        result = sh(job, rex + argv, timeout=10)
-        if not result or result.returncode:
-            return "undeliverable"  # An uncertain send must never be replayed.
-    return "delivered"
-
-
-def claude_homes():
-    return [path for path in Path.home().glob(".claude*") if path.is_dir()]
-
-
-def claude_running(session):
-    """True while any Claude process on this Mac has the conversation open; None when unknown."""
-    try:
-        for path in (p for home in claude_homes() for p in (home / "sessions").glob("*.json")):
-            row = read_record(path)
-            if row and row.get("sessionId") == session:
-                command = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(int(row["pid"]))],
-                                         capture_output=True, text=True, timeout=5).stdout
-                if Path(command.strip()).name in ("claude", "node"):
-                    return True
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        return None
-    return False
-
-
-def claude_session(session):
-    """The live Claude process holding this conversation: its pid, launch folder and whether one of
-    its shell commands is still running. None when it is closed or cannot be read."""
-    try:
-        for path in (p for home in claude_homes() for p in (home / "sessions").glob("*.json")):
-            row = read_record(path)
-            if row and row.get("sessionId") == session and Path(row.get("cwd") or "").is_dir():
-                pid = str(int(row["pid"]))
-                table = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True,
-                                       text=True, timeout=5, check=True).stdout.splitlines()
-                rows = [line.split(None, 2) for line in table if len(line.split(None, 2)) == 3]
-                if not any(row_pid == pid and Path(command.split()[0]).name in ("claude", "node")
-                           for row_pid, _, command in rows):
-                    continue
-                # Claude runs each shell command through its saved shell snapshot.
-                background = any(parent == pid and "shell-snapshots/" in command for _, parent, command in rows)
-                return {"pid": int(pid), "cwd": row["cwd"], "background": background}
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        pass
-    return None
-
-
-def claude_transcript(session):
-    return any(True for home in claude_homes() for _ in (home / "projects").glob(f"*/{session}.jsonl"))
-
-
-def reopen_claude(job, text):
-    """Resume a closed conversation in a new Rex tab with the message as its next prompt."""
+def axon_deliver(job, text):
+    """One attempt to put `text` into the job's conversation: Axon's (exit code, reason).
+    0 delivered, 75 nothing was sent, anything else must not be sent again."""
     env = os.environ | job["env"]
-    name = env.get("AGENT_WAKE_REX_REOPEN_SESSION")
-    origin = job.get("reopen_session")  # where agent-wake closed it, while that Rex session still exists
-    if origin and any(row["session_id"] == origin for row in rex_json("ls", "--json", env=job["env"])["sessions"]):
-        where = ["-s", origin]
-    else:
-        where = ["-s", rex_pending_session(name, lambda *a: rex_json(*a, env=job["env"]))] if name else []
-    launcher = json.loads(env.get("AGENT_WAKE_CLAUDE_COMMAND") or '["claude"]')
-    launcher[0] = shutil.which(launcher[0], path=env.get("PATH")) or launcher[0]
-    rex_json("run", *where, "-c", job.get("launch_cwd") or job["cwd"], "--focus=false", "--keep-open", "--shell=none", "--json",
-             "--", *launcher, "--resume", job["agent_session"], "--", text, env=job["env"])
+    argv = [*json.loads(env.get(AXON) or '["axon"]'), "deliver", job["agent"], job["agent_session"],
+            f"--say={text}", "--id", job["id"]]
+    if job.get("cwd"):
+        argv += ["--cwd", job["cwd"]]
+    if job.get("resume"):
+        argv.append("--resume")
+    try:
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+    except OSError as error:
+        return 75, f"Could not start Axon ({error.strerror})"
+    except subprocess.TimeoutExpired:
+        return 1, "Axon timed out after launch"
+    return result.returncode, (result.stderr.strip().splitlines() or [None])[-1]
 
 
 def deliver(job, text, sleep, attempts=30):
-    if job.get("mode") == "rex-claude":
-        for attempt in range(attempts):
-            result = rex_claude_send(job, text)
-            if result != "blocked" or attempts == 1:
-                return result
+    """Legacy transient jobs and the disk watch: wait out a busy conversation."""
+    for attempt in range(attempts):
+        code, _ = axon_deliver(job, text)
+        if code != 75:
+            return "delivered" if code == 0 else "undeliverable"
+        if attempt + 1 < attempts:
             sleep(60)
-        return "undeliverable"
-    if job.get("agent") == "codex":
-        result = sh(job, ["codex", "queue", "--thread", job["agent_session"], "--message", text])
-        return "delivered" if result and result.returncode == 0 else "undeliverable"
-    if job.get("pi_socket"):
-        for attempt in range(attempts):
-            reply = pi_request(job["pi_socket"], job["agent_session"], id=job["id"], text=text)
-            if reply == "busy":
-                if attempt + 1 < attempts:
-                    sleep(60)
-                continue
-            return {"accepted": "delivered", "gone": "pane-gone", "session-mismatch": "pane-changed"}.get(
-                reply, "undeliverable",
-            )
-        return "undeliverable"
     return "undeliverable"
 
 
@@ -519,31 +370,15 @@ def submit(job_file):
 
 
 def destination(ns):
-    pi_socket = None
-    mode = "native"
     identity = agent_identity(os.environ)
-    if (os.environ.get("REX_BLOCK")
-            and identity and identity[0] in ("claude", "pi")):
-        agent, session = identity
-        if agent == "claude":
-            if not re.fullmatch(REX_BLOCK_ID, os.environ["REX_BLOCK"]):
-                raise SystemExit("this Rex block ID is not valid; no wake was armed")
-            mode = "rex-claude"
-        else:
-            pi_socket = os.environ.get("AGENT_WAKE_PI_SOCKET")
-            if not pi_socket or pi_request(pi_socket, session) != "ready":
-                raise SystemExit("this Rex Pi session has no verified native wake inbox; no wake was armed")
-            mode = "pi-inbox"
-    elif identity and identity[0] == "codex":
-        agent, session = identity
-    else:
+    if not identity or (identity[0] in ("claude", "pi") and not os.environ.get("REX_BLOCK")):
         raise SystemExit("no native wake destination for this session; no wake was armed")
+    if identity[0] == "claude" and not re.fullmatch(REX_BLOCK_ID, os.environ["REX_BLOCK"]):
+        raise SystemExit("this Rex block ID is not valid; no wake was armed")
     env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
     env |= verdict_route(os.environ)
     env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
-    return {"agent": agent, "agent_session": session,
-            "mode": mode, "pi_socket": pi_socket, "env": env,
-            "rex_block": os.environ["REX_BLOCK"] if mode == "rex-claude" else None}
+    return {"agent": identity[0], "agent_session": identity[1], "env": env}
 
 
 def arm(ns):
@@ -574,51 +409,15 @@ def arm(ns):
     duplicate, note = save_wake(job)
     chosen = duplicate or job
     if chosen.get("phase") == "waiting":
-        rex_wake_changed(chosen, "arm")
+        waiting_changed(chosen, arm=True)
     healthy = worker_healthy()
     verb = "reused" if duplicate else "armed" if healthy else "saved"
     tail = ""
     if not healthy and chosen.get("phase"):
         tail += "; worker has no recent heartbeat, run agent-wake doctor"
-    if (chosen.get("agent") == "claude" and not chosen.get("keep_open")
-            and float(os.environ.get(CLOSE_AFTER) or 900) > 0):
+    if chosen.get("agent") == "claude" and not chosen.get("keep_open"):
         tail += "; a tab left waiting closes and reopens when this fires (--keep-open holds it)"
     print(f"{verb} {chosen['id']}: {describe(chosen)} for {target(chosen)}{tail}{note}")
-
-
-def deliver_message(argv):
-    parser = argparse.ArgumentParser(prog="agent-wake deliver")
-    parser.add_argument("agent", choices=("claude", "codex"))
-    parser.add_argument("session")
-    parser.add_argument("--key", required=True, help="an unsent message with the same key is not repeated")
-    parser.add_argument("--say", required=True)
-    parser.add_argument("--cwd", default=str(Path.home()), help="where a closed conversation reopens")
-    opts = parser.parse_args(argv)
-    if not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", opts.session):
-        parser.error("an exact conversation ID is required")
-    cwd = Path(opts.cwd).expanduser()
-    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    known = (claude_transcript(opts.session) if opts.agent == "claude" else
-             any(True for _ in codex_home.glob(f"*sessions/**/*{opts.session}.jsonl*")))
-    if not known or not cwd.is_dir():
-        print(f"{opts.agent} conversation {opts.session} cannot be resumed on this Mac", file=sys.stderr)
-        raise SystemExit(CANNOT_RESUME)
-    env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
-    env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
-    now = time.time()
-    job = make_job(MESSAGE, [opts.key], agent_session=opts.session, env=env, now=now, say=opts.say)
-    job.update(agent=opts.agent, mode="rex-claude" if opts.agent == "claude" else "native", pi_socket=None,
-               rex_block=None, cwd=str(cwd), resume=opts.agent == "codex", deadline=None,
-               phase="ready", ready_at=now, next_check=now)
-    with store_lock():
-        for _, row in saved_jobs(owner=(opts.agent, opts.session)):
-            if (row["trigger"] == MESSAGE and row["args"] == job["args"] and row["phase"] == "ready"
-                    and row["agent_session"] == opts.session):
-                print(f"reused {row['id']}: already waiting for {target(row)}")
-                return
-        write_record(STATE / f"{job['id']}.json", job)
-        adopt_rex_claude(now)
-    print(f"saved {job['id']}: message for {target(job)}")
 
 
 def arm_disk_watch(argv):
@@ -862,7 +661,7 @@ UNSAVED = set()  # worker only: wakes whose check times are newer than the servi
 UNSENT = set()  # worker only: wakes whose last change the service has not accepted yet
 TOUCHED = {}  # worker only: wake id -> when its check times were last saved
 TOKEN = []
-PATIENCE = [10]  # seconds to wait for the service; a turn hook waits less
+PATIENCE = [10]  # seconds to wait for the service
 
 
 class Unreachable(OSError):
@@ -1049,29 +848,12 @@ def changed_since(marks, name):
     return changed
 
 
-def release_idle(now):
-    """A Rex Claude that ended its turn gets the wakes held for it at once. Call under store_lock."""
-    for path, job in saved_jobs():
-        if (job.get("mode") == "rex-claude" and job.get("phase") == "ready" and job.get("rex_block")
-                and (job.get("next_check") or 0) > now):
-            turn = read_record(rex_turn_path(job["rex_block"])) or {}
-            if (turn.get("state") == "idle" and turn.get("session") == job["agent_session"]
-                    and turn.get("at", 0) > job.get("sending_at", 0)):
-                write_record(path, job | {"next_check": now})
-
-
 def cloud_round(now, last_sync, marks, busy):
     """The service's share of one worker pass. Returns when the mirror was last brought level."""
-    wrote, turned = changed_since(marks, "nudge"), changed_since(marks, "rex/turned")
     try:
-        if wrote or now - last_sync >= SYNC_SECONDS:
+        if changed_since(marks, "nudge") or now - last_sync >= SYNC_SECONDS:
             last_sync = now
             cloud_sync(busy)
-            turned = True
-        if turned:
-            with store_lock():
-                adopt_rex_claude(now)
-                release_idle(now)
     except (Unreachable, Conflict) as error:
         print(f"agent-wake: {error}", file=sys.stderr, flush=True)
     return last_sync
@@ -1081,16 +863,11 @@ def claim(identity):
     """A conversation resumed on this Mac brings its open wakes along."""
     env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
     env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
-    block = os.environ.get("REX_BLOCK", "")
     with store_lock():
         for path, job in saved_jobs(owner=identity):
             if job.get("phase") in ("waiting", "ready") and job.get("host") not in (None, this_host()):
-                moved = job | {"host": this_host(), "env": env | verdict_route(job["env"]), "next_check": time.time()}
-                if job.get("mode") == "rex-claude" and re.fullmatch(REX_BLOCK_ID, block):
-                    moved["rex_block"] = block
-                if moved.get("mode") == "resume-only" and moved["phase"] == "ready":
-                    moved["next_check"] = None
-                write_record(path, moved)
+                write_record(path, job | {"host": this_host(), "env": env | verdict_route(job["env"]),
+                                          "next_check": time.time()})
 
 
 def rex_json(*args, env=None):
@@ -1099,282 +876,30 @@ def rex_json(*args, env=None):
     return json.loads(result.stdout) if result.stdout.startswith("{") else {}
 
 
-def rex_hook_pid(block, agent):
-    foreground = rex_json("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
-    names = {"codex": {"codex"}, "claude": {"claude", "node"}, "pi": {"pi", "node", "bun"}}
-    if foreground.get("user_id") != os.getuid() or foreground.get("name") not in names[agent]:
-        return False
-    table = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid="], text=True, timeout=2)
-    parents = dict(tuple(map(int, row.split())) for row in table.splitlines())
-    pid = os.getppid()
-    while pid > 1:
-        if pid == foreground.get("pid"):
-            return pid
-        pid = parents.get(pid, 0)
-    return False
-
-
-def nested_claude():
-    table = subprocess.check_output(["/bin/ps", "-axo", "pid=,ppid=,comm="], text=True, timeout=2)
-    rows = {int(pid): (int(parent), Path(name).name) for pid, parent, name in
-            (line.split(None, 2) for line in table.splitlines() if len(line.split(None, 2)) == 3)}
-    pid, found = os.getppid(), 0
-    while pid in rows and pid > 1:
-        found += rows[pid][1] == "claude"
-        pid = rows[pid][0]
-    return found > 1
-
-
-@contextmanager
-def rex_move_lock():
-    directory = STATE / "rex"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (directory / "moves.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield directory
-
-
-def rex_pending_session(name, rex):
-    matches = [row["session_id"] for row in rex("ls", "--json")["sessions"] if row["label"] == name]
-    if matches:
-        return matches[0] if len(matches) == 1 else None
-    result = rex("api", "call", "session.create", json.dumps({"label": name}))
-    return result["session_id"]
-
-
-def remote_codex_tab(identity):
-    # App-server tools and hooks are not children of the attached Rex client.
-    agent, thread = identity
-    if agent != "codex" or not re.fullmatch(r"[0-9a-f-]{36}", thread):
-        return None
-    table = subprocess.check_output(["/bin/ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,args="],
-                                    text=True, errors="replace", timeout=2)
-    pattern = rf"^\s*(\d+) (?:\S*/)?codex --remote unix://\S+ resume {re.escape(thread)}$"
-    matches = re.findall(pattern, table, re.MULTILINE)
-    if len(matches) != 1:
-        return None
-    pid = int(matches[0])
-    blocks = subprocess.check_output(["rex", "--autostart=false", "--timeout=2s", "block", "ls",
-                                      "-A", "-q", "--short=false"], text=True, timeout=3)
-    for block in blocks.splitlines():
-        try:
-            fg = rex_json("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
-        except (ValueError, subprocess.SubprocessError):
-            continue
-        if fg.get("pid") == pid and fg.get("name") == "codex" and fg.get("user_id") == os.getuid():
-            return block, pid
-    return None
-
-
-def rex_wait_lifecycle(action, identity, block, env=None, *, remote_pid=None):
-    """Only a verified agent can park a tab. Its worker can return that same process."""
-    with rex_move_lock() as directory:
-        path = directory / f"{block}.json"
-        parked = read_record(path)
-        if parked and parked["owner"] != list(identity):
-            return
-        if not parked and action in ("start", "close"):
-            return
-        waiting = {canonical_trigger(job["trigger"]) for _, job in saved_jobs(owner=identity)
-                   if (job.get("agent"), job.get("agent_session")) == identity and job.get("phase") == "waiting"}
-        review = "verdict" in waiting
-        if waiting and parked and parked.get("review", False) == review:
-            if not parked.get("pid") and action != "close":
-                pid = rex_hook_pid(block, identity[0])
-                if pid:
-                    write_record(path, parked | {"pid": pid})
-            return
-        if not waiting and not parked:
-            return
-
-        def rex(*args):
-            return rex_json(*args, env=env)
-
-        if action == "close" or remote_pid:
-            pid = remote_pid or parked.get("pid")
-            foreground = rex("block", "call", "-s", block, "-b", block, "process").get("foreground") or {}
-            if not pid or foreground.get("pid") != pid:
-                return
-        else:
-            pid = rex_hook_pid(block, identity[0])
-            if not pid:
-                return
-        details = rex("block", "inspect", block, "-s", block, "--json")
-        current, window = details["session_id"], details["block"].get("window_id")
-        if not window or (parked and parked["window"] != window):
-            return
-        if parked and current != parked["pending"]:
-            path.unlink()
-            return
-        panes = rex("block", "ls", "-s", current, "--json")["blocks"]
-        if [pane["block_id"] for pane in panes if pane.get("window_id") == window] != [block]:
-            return
-        if waiting:
-            settings = env or os.environ
-            name = (settings.get("AGENT_WAKE_REX_VERDICT_SESSION", "Verdict Review Pending") if review
-                    else settings.get("AGENT_WAKE_REX_SESSION", "Agent Wake Pending"))
-            destination = rex_pending_session(name, rex)
-            if not destination or destination == current:
-                return
-            write_record(path, {"owner": list(identity), "window": window, "origin": parked["origin"] if parked else current,
-                                "pending": destination, "pid": pid, "review": review,
-                                "at": parked.get("at", time.time()) if parked else time.time()})
-        else:
-            destination = parked["origin"]
-        try:
-            rex("window", "move", window, "-s", current, "--to", destination)
-        except (OSError, subprocess.SubprocessError):
-            # A timeout can follow a successful move. Check before allowing a retry.
-            if waiting and rex("block", "inspect", block, "-s", block, "--json")["session_id"] == current:
-                if parked:
-                    write_record(path, parked)
-                else:
-                    path.unlink()
-            raise
-        if not waiting:
-            path.unlink()
-
-
-CLOSE_AFTER = "AGENT_WAKE_CLOSE_AFTER"  # seconds a waiting tab stays parked before it closes; 0 never closes
-
-
-def close_parked(now):
-    """Close each Claude tab that has waited long enough; its wake reopens the conversation.
-
-    shortcut: Claude only, Codex and Pi tabs stay parked; add them once their reopen is proven."""
-    limit = float(os.environ.get(CLOSE_AFTER) or 900)
-    if limit <= 0:
-        return
-    with rex_move_lock() as directory:
-        for path in directory.glob("block:*.json"):
-            parked = read_record(path) or {}
-            owner = tuple(parked.get("owner") or ())
-            if len(owner) != 2 or owner[0] != "claude":
-                continue
-            if "at" not in parked:
-                write_record(path, parked | {"at": now})
-                continue
-            if now - parked["at"] < limit:
-                continue
-            jobs = [(job_path, job) for job_path, job in saved_jobs(owner=owner)
-                    if (job.get("agent"), job.get("agent_session")) == owner and job.get("phase") == "waiting"]
-            if not jobs or any(job.get("keep_open") for _, job in jobs):
-                continue
-            session = claude_session(owner[1])
-            env = jobs[0][1]["env"]
-            turn = rex_claude_idle(path.stem, owner[1], env)
-            if not session or session["background"] or isinstance(turn, str) or now - turn.get("at", 0) < limit:
-                continue  # also: a reply the user just got stays on screen for the full wait
-            with store_lock():
-                for job_path, job in jobs:
-                    write_record(job_path, job | {"launch_cwd": session["cwd"], "reopen_session": parked["origin"]})
-            rex_json("block", "close", path.stem, env=env)
-            path.unlink(missing_ok=True)
-
-
-def rex_wake_changed(job, action):
+def waiting_changed(job, arm=False):
+    """Tell Axon what this conversation still waits on; Axon parks, returns and closes its Rex tab.
+    Only arming speaks for the caller's own pane."""
     identity = (job.get("agent"), job.get("agent_session"))
     if not all(identity):
         return
     try:
-        if action == "arm":
-            block = os.environ.get("REX_BLOCK", "")
-            if re.fullmatch(REX_BLOCK_ID, block):
-                rex_wait_lifecycle(action, identity, block)
-            else:
-                remote = remote_codex_tab(identity)
-                if remote:
-                    rex_wait_lifecycle(action, identity, remote[0], remote_pid=remote[1])
-            return
-        for path in (STATE / "rex").glob("block:*.json"):
-            if (read_record(path) or {}).get("owner") == list(identity):
-                try:
-                    rex_wait_lifecycle("close", identity, path.stem, job.get("env"))
-                except subprocess.CalledProcessError as error:
-                    if f'block target "{path.stem}" not found' not in (error.stderr or ""):
-                        raise
-                    # The pane closed, e.g. the conversation resumed in another one.
-                    path.unlink(missing_ok=True)
+        waiting = [row for _, row in saved_jobs(owner=identity)
+                   if (row.get("agent"), row.get("agent_session")) == identity and row.get("phase") == "waiting"]
+        env = os.environ | (job.get("env") or {})
+        if not arm:
+            env.pop("REX_BLOCK", None)
+        argv = [*json.loads(env.get(AXON) or '["axon"]'), "waiting", *identity]
+        for kind in sorted({canonical_trigger(row["trigger"]) for row in waiting}):
+            argv += ["--kind", kind]
+        if any(row.get("keep_open") for row in waiting):
+            argv.append("--keep-open")
+        if not waiting:
+            argv.append("--clear")
+        updated = subprocess.run(argv, env=env, capture_output=True, timeout=30).returncode == 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        updated = False
+    if not updated:
         print("agent-wake: could not update the Rex waiting tab", file=sys.stderr)
-
-
-def rex_hook(argv):
-    parser = argparse.ArgumentParser(prog="agent-wake rex-hook")
-    parser.add_argument("agent", choices=("codex", "claude", "pi"))
-    parser.add_argument("action", choices=("start", "stop"))
-    opts = parser.parse_args(argv)
-    PATIENCE[0] = 3  # the agent's turn waits on this hook
-    try:
-        if opts.agent == "pi":
-            session = os.environ.get("PI_SESSION_FILE")
-        else:
-            event = json.load(sys.stdin)
-            expected_event = {"start": "UserPromptSubmit", "stop": "Stop"}[opts.action]
-            if event.get("hook_event_name") != expected_event or event.get("agent_id"):
-                return
-            session = event["session_id"]
-        if isinstance(session, str) and session:
-            identity = (opts.agent, session)
-            block = os.environ.get("REX_BLOCK", "")
-            if opts.agent == "claude" and nested_claude():
-                return  # `claude -p` run by the pane's own agent inherits REX_BLOCK.
-            if opts.agent == "claude" and re.fullmatch(REX_BLOCK_ID, block):
-                rex_claude_turn(opts.action, session, block)
-            if re.fullmatch(REX_BLOCK_ID, block):
-                # A conversation verified in this pane has left any other tab it parked.
-                left = [path for path in (STATE / "rex").glob("block:*.json")
-                        if path.stem != block and (read_record(path) or {}).get("owner") == list(identity)]
-                if left and rex_hook_pid(block, opts.agent):
-                    for path in left:
-                        path.unlink(missing_ok=True)
-                rex_wait_lifecycle(opts.action, identity, block)
-            elif opts.agent == "codex" and opts.action == "stop" and any(
-                job.get("phase") == "waiting" and (job.get("agent"), job.get("agent_session")) == identity
-                for _, job in saved_jobs(owner=identity)
-            ):
-                rex_wake_changed({"agent": opts.agent, "agent_session": session}, "arm")
-    except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError):
-        print("agent-wake: could not update the Rex waiting tab", file=sys.stderr)
-
-
-def adopt_rex_claude(now):
-    """Point each Claude wake at the pane its session last reported a turn from.
-
-    Covers wakes armed before live delivery existed and sessions resumed in another pane.
-    Call under store_lock."""
-    panes = {}
-    for path in (STATE / "rex").glob("turn-block:*.json"):
-        turn = read_record(path) or {}
-        if turn.get("at", 0) >= panes.get(turn.get("session"), (0,))[0]:
-            panes[turn.get("session")] = (turn.get("at", 0), path.stem[len("turn-"):])
-    if cloud() and MIRROR is None:
-        return  # the worker does this from its mirror
-    for path, job in saved_jobs():
-        if (job.get("agent") == "claude" and job.get("mode") in ("resume-only", "rex-claude")
-                and job.get("phase") in ("waiting", "ready") and job.get("agent_session") in panes
-                and job.get("rex_block") != panes[job["agent_session"]][1]):
-            write_record(path, job | {"mode": "rex-claude", "rex_block": panes[job["agent_session"]][1],
-                                      "next_check": now})
-
-
-def rex_claude_turn(action, session, block):
-    """Record whether this Rex Claude is between turns; a turn end delivers held wakes at once."""
-    (STATE / "rex").mkdir(mode=0o700, parents=True, exist_ok=True)
-    now = time.time()
-    with store_lock():
-        write_record(rex_turn_path(block), {"session": session, "at": now,
-                                            "state": "idle" if action == "stop" else "busy"})
-        if cloud():
-            (STATE / "rex" / "turned").touch()  # the worker adopts the pane and releases held wakes
-            return
-        adopt_rex_claude(now)
-        if action != "stop":
-            return
-        for path, job in saved_jobs():
-            if (job.get("mode") == "rex-claude" and job.get("phase") == "ready"
-                    and (job.get("agent_session"), job.get("rex_block")) == (session, block)):
-                write_record(path, job | {"next_check": now})
 
 
 def same_review(row, job):
@@ -1500,50 +1025,13 @@ def wake_text(job):
 
 
 def send_saved(job):
-    text = wake_text(job)
-    if job["agent"] == "codex":
-        argv = ["codex", "queue", "--thread", job["agent_session"], "--message", text]
-        if job.get("resume"):
-            argv.append("--resume")
-        try:
-            result = subprocess.run(argv, env=job["env"], capture_output=True, text=True, timeout=25)
-        except OSError as error:
-            return "ready", f"Could not start Codex queue ({error.strerror})", None
-        except subprocess.TimeoutExpired:
-            return "uncertain", "Codex queue timed out after launch", None
-        if result.returncode:
-            return "uncertain", f"Codex queue exited {result.returncode} after launch", None
-        resume = ("warning" if result.stderr.strip() else "requested") if job.get("resume") else None
-        return "queued", None, resume
-    if job["mode"] == "pi-inbox":
-        path = job.get("pi_socket")
-        if not path:
-            return "ready", "Waiting for this Pi session to register an inbox", None
-        response = pi_request(path, job["agent_session"], id=job["id"], text=text)
-        if response in ("gone", "busy", "session-mismatch"):
-            return "ready", f"Pi inbox {response}", None
-        if response == "accepted":
-            return "queued", None, None
-        return "uncertain", "Pi inbox reply did not confirm acceptance", None
-    result = deliver(job, text, lambda _: None, attempts=1)
-    reopens = job["trigger"] == MESSAGE or bool(job.get("launch_cwd"))  # a message, or a tab agent-wake closed
-    if result == "blocked" and reopens and claude_running(job["agent_session"]) is False:
-        result = "pane-gone"  # A tab closed mid-turn leaves its turn record busy forever.
-    if result in ("pane-gone", "pane-changed"):
-        # Two processes on one conversation would fork it: reopen only on proof that it is closed.
-        if not reopens or claude_running(job["agent_session"]) is not False:
-            return "ready", result, None
-        try:
-            reopen_claude(job, text)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            # Safe to retry: the next attempt first checks whether this one opened the conversation.
-            return "ready", f"Could not reopen the conversation ({type(error).__name__})", None
-        return "queued", None, "requested"
-    if result == "delivered":
-        return "queued", None, None
-    if result == "blocked":
-        return "ready", "Agent is busy or blocked", None
-    return "uncertain", f"Delivery outcome: {result}", None
+    code, reason = axon_deliver(job, wake_text(job))
+    if code == 0:
+        # On success Axon's only remark is a Codex resume warning.
+        return "queued", None, ("warning" if reason else "requested") if job.get("resume") else None
+    if code == 75:
+        return "ready", reason or "Agent is busy or blocked", None
+    return "uncertain", reason or f"Axon deliver exited {code}", None
 
 
 def done_time(value):
@@ -1569,8 +1057,7 @@ def advance(path, now):
         changes = {"checked_at": now, "next_check": now + job["every"]}
         expired = job.get("deadline") is not None and now >= job["deadline"]
         if verdict:
-            state, error = verdict_state(job, follow=(not expired and job["mode"] != "resume-only"
-                                                      and bool(job.get("last_ok_at"))))
+            state, error = verdict_state(job, follow=not expired and bool(job.get("last_ok_at")))
             if state:
                 changes.update(last_ok_at=now, failures=0, error=None)
                 if state.get("task"):
@@ -1597,11 +1084,11 @@ def advance(path, now):
                 return
             job.update(changes)
             if job["phase"] == "ready":
-                job["next_check"] = None if job["mode"] == "resume-only" else now
+                job["next_check"] = now
             write_record(path, job)
         if job["phase"] != "waiting":
-            rex_wake_changed(job, "close")
-    if job["phase"] != "ready" or job["mode"] == "resume-only":
+            waiting_changed(job)
+    if job["phase"] != "ready":
         return
     with store_lock():
         if read_record(path) != job:
@@ -1615,9 +1102,8 @@ def advance(path, now):
             return
         job.update(phase=phase, error=error, resume_result=resume)
         if phase == "ready":
-            retry = job.get("send_retries", 0) + 1
-            job["send_retries"] = retry
-            job["next_check"] = finished + min(900, 15 * 2 ** min(retry, 6))
+            job["send_retries"] = job.get("send_retries", 0) + 1
+            job["next_check"] = finished + 15  # no hook reports the turn's end: look again soon
         elif phase == "queued":
             job["queued_at"] = finished
         else:
@@ -1626,13 +1112,10 @@ def advance(path, now):
 
 
 def recover_interrupted():
-    waiting, known = {}, {}
+    waiting = {}
     now = time.time()
     with store_lock():
-        adopt_rex_claude(now)
         for path, job in saved_jobs():
-            # The worker reaches Rex through the environment a wake was armed in.
-            known[None] = known[(job.get("agent"), job.get("agent_session"))] = job
             if job.get("phase") == "waiting":
                 waiting[(job.get("agent"), job.get("agent_session"))] = job
             if job.get("phase") == "sending":
@@ -1643,13 +1126,8 @@ def recover_interrupted():
                   and job.get("next_check", now) > now and not job.get("error")):
                 job.update(next_check=now, last_ok_at=None)
                 write_record(path, job)
-    for path in (STATE / "rex").glob("block:*.json"):
-        owner = tuple((read_record(path) or {}).get("owner") or ())
-        if len(owner) == 2:
-            waiting.setdefault(owner, {"agent": owner[0], "agent_session": owner[1],
-                                       "env": (known.get(owner) or known.get(None) or {}).get("env")})
     for job in waiting.values():
-        rex_wake_changed(job, "close")
+        waiting_changed(job)  # Axon may have missed a change while this worker was down
 
 
 def worker_healthy():
@@ -1679,7 +1157,6 @@ def worker(once=False):
         last_sync, marks = time.time(), {}
         last_heartbeat = 0
         last_pruned = 0
-        last_closed = time.time()
         running, seen = {}, {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
             while True:
@@ -1695,13 +1172,6 @@ def worker(once=False):
                     last_pruned = now
                 if cloud():
                     last_sync = cloud_round(now, last_sync, marks, {path.stem for path in running})
-                if now - last_closed >= 60:
-                    last_closed = now
-                    try:
-                        close_parked(now)
-                    except Exception as error:  # a tab that could not be closed is tried again next minute
-                        print(f"agent-wake: could not close a waiting tab ({type(error).__name__})",
-                              file=sys.stderr, flush=True)
                 for path, future in list(running.items()):
                     if future.done():
                         del running[path]
@@ -1791,7 +1261,6 @@ def status_rows(identity=None, doctor=False, label_timeout=4):
     return rows
 
 
-
 def verified_identity():
     identity = agent_identity(os.environ)
     if identity is None:
@@ -1864,7 +1333,7 @@ def acknowledge(wake_id):
             raise SystemExit("This wake is not ready to acknowledge")
         job.update(phase="acknowledged", acknowledged_at=time.time(), next_check=None)
         write_record(path, job)
-    rex_wake_changed(job, "close")
+    waiting_changed(job)
     print(f"acknowledged {wake_id}")
 
 
@@ -1880,32 +1349,17 @@ def transfer(wake_id, source):
         if (new_owner["agent"], new_owner["agent_session"]) != new_identity:
             raise SystemExit("Could not verify a native destination for this conversation")
         new_owner["env"] = new_owner["env"] | verdict_route(job["env"])
-        candidate = job | new_owner
+        candidate = {key: value for key, value in job.items()  # fields older records carry
+                     if key not in ("mode", "rex_block", "pi_socket", "launch_cwd", "reopen_session")} | new_owner
         if cloud():
             candidate["host"] = this_host()
         if any(same_wait(row, candidate) for _, row in saved_jobs(owner=new_identity)):
             raise SystemExit("The destination already owns a wake for this review")
         candidate.update(resume=False, next_check=time.time())
-        if candidate["mode"] == "resume-only" and candidate["phase"] == "ready":
-            candidate["next_check"] = None
         write_record(path, candidate)
-    rex_wake_changed(job, "close")
-    rex_wake_changed(candidate, "arm")
+    waiting_changed(job)
+    waiting_changed(candidate, arm=True)
     print(f"transferred {wake_id}: {target(candidate)}")
-
-
-def register_pi():
-    identity = verified_identity()
-    path = os.environ.get("AGENT_WAKE_PI_SOCKET")
-    if identity[0] != "pi" or not path or pi_request(path, identity[1]) != "ready":
-        raise SystemExit("Could not verify this Pi session's inbox")
-    with store_lock():
-        for record, job in saved_jobs(owner=identity):
-            if (job.get("agent"), job.get("agent_session")) == identity and job.get("mode") == "pi-inbox":
-                if job.get("phase") not in ("waiting", "ready"):
-                    continue
-                job.update(pi_socket=path, next_check=time.time())
-                write_record(record, job)
 
 
 def recover_legacy(wake_id, apply=False):
@@ -1929,9 +1383,8 @@ def recover_legacy(wake_id, apply=False):
         labels = legacy_labels()
         if read_record(path) != job or labels is None or label(wake_id) in labels:
             raise SystemExit("The wake or legacy registration changed during recovery")
-        candidate = job | {"phase": "waiting", "mode": "pi-inbox" if job.get("pi_socket") else "native",
-                           "next_check": time.time(), "deadline": None, "task": state.get("task"),
-                           "every": 15, "resume": False}
+        candidate = job | {"phase": "waiting", "next_check": time.time(), "deadline": None,
+                           "task": state.get("task"), "every": 15, "resume": False}
         if any(same_wait(row, candidate) for _, row in saved_jobs(owner=verified_identity())):
             raise SystemExit("This conversation already has a managed wake for the review")
         write_record(path, candidate)
@@ -1948,7 +1401,7 @@ def cancel_saved(wake_id):
             raise SystemExit("A send is in progress; check status before cancelling")
         job.update(phase="cancelled", next_check=None, finished_at=time.time())
         write_record(path, job)
-    rex_wake_changed(job, "close")
+    waiting_changed(job)
     print(f"cancelled {wake_id}")
     return True
 
@@ -2015,9 +1468,6 @@ def command(argv):
         context = resume_context(verified_identity())
         if context:
             print(context)
-    elif name == "register-pi":
-        parser.parse_args(args)
-        register_pi()
     elif name == "publish-hook":
         parser.parse_args(args)
         review = os.environ.get("VERDICT_REVIEW_ID")
@@ -2032,11 +1482,13 @@ def command(argv):
 
 def main(argv):
     if argv[:1] == ["rex-hook"]:
-        return rex_hook(argv[1:])
+        # shortcut: forwarder for hooks registered under the old command, remove once the registrations call axon
+        axon = json.loads(os.environ.get(AXON) or '["axon"]')
+        os.execvp(axon[0], [*axon, *argv])
     if argv[:1] == ["run"]:
         return run_job(argv[1])
     if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer", "migrate",
-                            "resume-context", "register-pi", "publish-hook"):
+                            "resume-context", "publish-hook"):
         return command(argv)
     if argv[:1] == ["cancel"]:
         parser = argparse.ArgumentParser(prog="agent-wake cancel")
@@ -2045,8 +1497,6 @@ def main(argv):
         if not cancel_saved(wake_id):
             cancel(wake_id)
         return
-    if argv[:1] == ["deliver"]:
-        return deliver_message(argv[1:])
     if argv[:1] == ["watch-disk"]:
         return arm_disk_watch(argv[1:])
     if argv[:1] == ["rebind-verdict"]:
@@ -2060,7 +1510,7 @@ def main(argv):
         return rebind_verdict(opts.wake_id, opts.review_id, opts.old_origin, opts.recover_unregistered)
     p = argparse.ArgumentParser(prog="agent-wake", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("trigger", choices=(*(t for t in TRIGGERS if t != MESSAGE), *trigger_aliases()))
+    p.add_argument("trigger", choices=(*TRIGGERS, *trigger_aliases()))
     p.add_argument("args", nargs="*")
     p.add_argument("--say", help="message to send instead of the default")
     p.add_argument("--every", type=float, help="seconds between checks")

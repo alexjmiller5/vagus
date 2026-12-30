@@ -13,8 +13,6 @@ from urllib.parse import parse_qsl, urlsplit
 import test_durable_wake as durable
 from test_agent_wake import aw
 
-BLOCK = "block:01a2a4b2-a204-7d52-88e0-fc8b0e4dcc9c"
-
 
 class Service(http.server.BaseHTTPRequestHandler):
     """The service's contract, in memory. cloud/test/service.test.js holds the real one to it."""
@@ -121,12 +119,12 @@ class CloudStoreTests(CloudBase):
         path = self.arm()
         aw.worker(once=True)
         self.assertEqual(self.read(path)["phase"], "queued")
-        self.assertIn("--thread thread-for-review", (self.bin / "queue.log").read_text())
+        self.assertIn("deliver codex thread-for-review", self.queued()[0])
         self.assertIn("mini", self.service.hosts)
         aw.main(["ack", path.stem])
         self.assertEqual(self.read(path)["phase"], "acknowledged")
         aw.worker(once=True)
-        self.assertEqual(len((self.bin / "queue.log").read_text().splitlines()), 1)
+        self.assertEqual(len(self.queued()), 1)
 
     def test_routine_checks_stay_on_the_worker_and_are_saved_by_the_next_sync(self):
         self.review()
@@ -207,7 +205,7 @@ class CloudStoreTests(CloudBase):
         aw.cloud_sync()
         self.service.down = True
         aw.advance(path, self.read(path)["armed"] + 1)
-        self.assertIn("--thread thread-for-review", (self.bin / "queue.log").read_text())
+        self.assertIn("deliver codex thread-for-review", self.queued()[0])
         self.assertEqual((self.read(path)["phase"], aw.read_record(path)["phase"]), ("waiting", "queued"))
         self.assertEqual(len(self.writes()), 2)  # the arm, then one failed save: later changes wait for a sync
         with self.assertRaises(aw.Unreachable):
@@ -218,7 +216,7 @@ class CloudStoreTests(CloudBase):
         self.assertEqual(self.read(path)["phase"], "queued")
         self.assertEqual((aw.MIRROR, aw.UNSENT), ({}, set()))
         aw.advance(path, self.read(path)["armed"] + 100)
-        self.assertEqual(len((self.bin / "queue.log").read_text().splitlines()), 1)
+        self.assertEqual(len(self.queued()), 1)
 
     def test_a_delivered_wake_leaves_the_worker(self):
         self.review("done")
@@ -307,26 +305,6 @@ class CloudStoreTests(CloudBase):
         aw.resume_context(("codex", "thread-for-review"))
         self.assertEqual((self.writes(), self.read(path)["host"]), (["PUT /v1/wakes/" + path.stem], "mini"))
 
-    def test_turn_hooks_make_no_service_call_and_the_worker_releases_held_wakes(self):
-        path = self.arm()
-        held = self.read(path) | {"agent": "claude", "agent_session": "sess", "mode": "rex-claude", "phase": "ready",
-                                   "rex_block": BLOCK, "sending_at": 50, "next_check": time.time() + 900}
-        self.service.wakes[path.stem] = (2, held)
-        self.service.calls.clear()
-        aw.rex_claude_turn("stop", "sess", BLOCK)
-        self.assertEqual(self.service.calls, [])
-        aw.MIRROR = {}
-        marks = {}
-        with patch.object(aw, "adopt_rex_claude"):
-            aw.cloud_round(time.time(), 0, marks, set())
-            self.assertLessEqual(aw.read_record(path)["next_check"], time.time())
-            aw.MIRROR[path.stem]["next_check"] = time.time() + 900
-            aw.cloud_round(time.time(), time.time(), marks, set())  # nothing happened since
-            self.assertGreater(aw.read_record(path)["next_check"], time.time())
-            aw.rex_claude_turn("start", "sess", BLOCK)
-            aw.cloud_round(time.time(), time.time(), marks, set())  # mid-turn: still held
-            self.assertGreater(aw.read_record(path)["next_check"], time.time())
-
     def test_doctor_shows_when_each_mac_last_asked(self):
         import contextlib
         import io
@@ -346,8 +324,7 @@ class DurableWakesInTheCloud(CloudBase):
     LOCAL_ONLY = ("legacy", "rebind", "rebound", "migration", "unregistered", "transient",
                   "test_arm_is_idempotent_and_does_not_expire_open_reviews",
                   "test_open_review_after_update_gets_a_new_wake",
-                  "test_open_reviews_are_followed_through_one_shared_listing",
-                  "test_pi_registration_updates_only_exact_waiting_session")
+                  "test_open_reviews_are_followed_through_one_shared_listing")
 
     def setUp(self):
         if any(word in self._testMethodName for word in self.LOCAL_ONLY):

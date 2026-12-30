@@ -51,7 +51,7 @@ test("Rex Pi inbox targets its exact session and waits for approval to finish", 
     sessionManager: { getSessionId: () => "exact", getSessionFile: () => session } };
   try {
     await handlers.get("session_start")({}, ctx);
-    const socketPath = process.env.AGENT_WAKE_PI_SOCKET;
+    const socketPath = process.env.AXON_PI_SOCKET;
     expect(socketPath).toBeTruthy();
     const send = (overrides: Record<string, unknown> = {}) => new Promise<string>((resolve, reject) => {
       const socket = connect(socketPath!);

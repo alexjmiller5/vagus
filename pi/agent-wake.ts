@@ -17,7 +17,7 @@ export default function agentWake(pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     closeWakeInbox?.();
-    delete process.env.AGENT_WAKE_PI_SOCKET;
+    delete process.env.AXON_PI_SOCKET;
     wakeStarting = false;
     readWakeContext = true;
     checkRexTitle = true;
@@ -77,7 +77,7 @@ export default function agentWake(pi: ExtensionAPI) {
       active = false;
       server.close();
       rmSync(directory, { recursive: true, force: true });
-      if (process.env.AGENT_WAKE_PI_SOCKET === path) delete process.env.AGENT_WAKE_PI_SOCKET;
+      if (process.env.AXON_PI_SOCKET === path) delete process.env.AXON_PI_SOCKET;
     };
     closeWakeInbox = close;
     await new Promise<void>((resolve) => {
@@ -86,10 +86,10 @@ export default function agentWake(pi: ExtensionAPI) {
         resolve();
       });
       server.listen(path, () => {
-        process.env.AGENT_WAKE_PI_SOCKET = path;
+        process.env.AXON_PI_SOCKET = path;
         // The verifier connects back into this process. Let the event loop
         // serve the probe before the extension starts handling user input.
-        const register = spawn("agent-wake", ["register-pi"], { stdio: "ignore" });
+        const register = spawn("axon", ["register-pi"], { stdio: "ignore" });
         register.on("error", () => {});
         resolve();
       });
@@ -97,12 +97,12 @@ export default function agentWake(pi: ExtensionAPI) {
   });
 
   pi.on("agent_start", () => {
-    spawnSync("agent-wake", ["rex-hook", "pi", "start"], { timeout: 10000, stdio: "ignore" });
+    spawnSync("axon", ["rex-hook", "pi", "start"], { timeout: 10000, stdio: "ignore" });
   });
   pi.on("agent_settled", (_event, ctx) => {
     wakeStarting = false;
     if (ctx.isIdle()) {
-      spawnSync("agent-wake", ["rex-hook", "pi", "stop"], { timeout: 10000, stdio: "ignore" });
+      spawnSync("axon", ["rex-hook", "pi", "stop"], { timeout: 10000, stdio: "ignore" });
     }
   });
 

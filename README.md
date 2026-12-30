@@ -1,8 +1,10 @@
 # Agent Wake
 
-Arm a wake when a coding agent is blocked. The local worker saves the wait and delivers a message to the same native conversation when the trigger fires.
+Arm a wake when a coding agent is blocked. The local worker saves the wait, checks its trigger and, when it fires, has Axon deliver a message to the same native conversation.
 
 Install with Nix or import `homeManagerModules.default` and set `services.agent-wake.enable = true`. Home Manager starts a supervised login worker on macOS. On other systems, supervise `agent-wake worker` as a user service. Sign in through the native CLI for any integration you use, such as Codex or `gh`.
+
+Agent Wake needs Axon's `axon` command on the `PATH` of the worker and of the agents: Axon owns putting text into a conversation and managing its Rex tab.
 
 ```sh
 agent-wake cmd 'test -f /tmp/example-ready' --say 'Continue the import'
@@ -40,40 +42,23 @@ Then set, for both the CLI and the worker (the Home Manager module's `environmen
 
 The worker moves the wakes saved on the Mac into the service when it first starts with the address set, and keeps the old files in `migrated/` under the state directory. `agent-wake migrate` does the same by hand. `agent-wake doctor` shows when each Mac's worker last asked the service.
 
-## Messages from other services
+## Delivery and Rex tabs
 
-```sh
-agent-wake deliver claude SESSION_ID --key task-42 --say 'New email arrived' --cwd ~/work
-```
+Agent Wake calls Axon through two commands and never the other way round:
 
-`deliver` sends a message to an existing Claude or Codex conversation. A live session gets it like any other wake. A closed Claude conversation reopens in a new Rex tab with the message as its next prompt, but only once no process on this Mac has it open. An unsent message with the same `--key` is not repeated. Exit code 4 means the conversation cannot be resumed on this Mac.
+- `axon deliver AGENT SESSION --say TEXT --id WAKE_ID [--cwd DIR] [--resume]` sends a ready wake. Exit 0 marks the wake queued. Exit 75 means the conversation is busy and nothing was sent: the wake stays ready and the worker tries again 15 seconds later. Any other exit marks the wake uncertain with Axon's reason, and it is never sent again.
+- `axon waiting AGENT SESSION [--kind TRIGGER]... [--keep-open]`, or `--clear`, tells Axon what the conversation still waits on. Agent Wake sends it on arm, ack, cancel, fire, timeout and transfer, and again for every waiting conversation when the worker starts. If the call fails, Agent Wake prints one warning line and the wake carries on.
 
-## Pending wakes in Rex
+Axon parks a waiting tab, closes a Claude tab that has waited long enough and reopens the conversation when its wake fires. Arm with `--keep-open` to hold the tab. The turn hooks, the pending Rex sessions and the close timer are Axon's and are documented there.
 
-Install Agent Wake in the agent's `PATH` and register the commands below as native agent hooks. Codex and Claude pass their hook payload on standard input. Pi calls its commands from its extension lifecycle with `PI_SESSION_FILE` in the child environment.
-
-| Agent | Turn starts | Turn ends |
-| --- | --- | --- |
-| Codex | `agent-wake rex-hook codex start` on `UserPromptSubmit` | `agent-wake rex-hook codex stop` on `Stop` |
-| Claude | `agent-wake rex-hook claude start` on `UserPromptSubmit` | `agent-wake rex-hook claude stop` on `Stop` |
-| Pi | `agent-wake rex-hook pi start` on `agent_start` | `agent-wake rex-hook pi stop` when a turn settles idle |
-
-A single-pane Rex tab moves to **Verdict Review Pending** while any Verdict review is waiting. Other waits use **Agent Wake Pending**. When the last review clears, the tab moves to Agent Wake Pending if another wait remains. When all waits clear, it returns to its original session without taking focus. Messages leave the tab parked. Turn hooks retry missed moves. Split tabs and tabs manually moved to a different session stay where they are. Set `AGENT_WAKE_REX_VERDICT_SESSION` and `AGENT_WAKE_REX_SESSION` to customize the two names.
-
-A parked Claude tab closes once it has waited `AGENT_WAKE_CLOSE_AFTER` seconds (default 900; `0` never closes) since it was parked and since its last turn ended. Its wake then reopens the conversation in the Rex session it came from, in its launch folder, with the wake as the next prompt. A tab stays open while a shell command started by that Claude is still running, while a turn is running or the input box holds text, and when any of its waits was armed with `--keep-open`. A tab the user closed is never reopened by a wake. Codex and Pi tabs stay parked.
-
-Claude in Rex gets live delivery through Rex itself. Its `rex-hook claude start|stop` hooks record whether the session is between turns. When a wake fires and the session is idle with an empty input box, Agent Wake types the message into that Rex block and presses Enter. If a turn is running, a dialog is open, or the user has typed into the box, the wake is held and retried the moment the next turn ends. It never types into a block whose recorded session or foreground program differs.
-
-For Codex app-server sessions without `REX_BLOCK`, Agent Wake matches the exact thread to a single local `codex --remote unix://… resume <thread>` client and verifies its foreground process in Rex. Missing or ambiguous clients leave tabs in place. Wake delivery works independently of tab placement.
+Claude and Pi wakes can only be armed inside a Rex pane (`REX_BLOCK`); Codex wakes need its thread ID.
 
 ## Integration settings
 
 - `AGENT_WAKE_LAPTOP_HOST` supplies a default SSH host for `laptop`.
 - `AGENT_WAKE_UNLOCK_CHECK` is a local command whose exit status is zero when unlocked.
 - `AGENT_WAKE_TRIGGER_ALIASES` maps legacy trigger names to canonical names as a JSON object.
-- `AGENT_WAKE_CLAUDE_COMMAND` is a JSON argument array that starts Claude when `deliver` reopens a conversation. The default is `["claude"]`.
-- `AGENT_WAKE_REX_REOPEN_SESSION` names the Rex session for reopened conversations whose original session is unknown or gone. It is created if missing.
-- `AGENT_WAKE_CLOSE_AFTER` is how many seconds a waiting Claude tab stays parked before it closes. `0` keeps every tab open.
+- `AGENT_WAKE_AXON_COMMAND` is a JSON argument array that runs Axon. The default is `["axon"]`.
 - `VERDICT_URL` and `VERDICT_PROXY_HEADERS_COMMAND` configure the Verdict CLI integration.
 - `AGENT_WAKE_REX_OWNER_COMMAND` accepts a JSON argument array for a Rex disk-watch ownership adapter.
 
@@ -81,4 +66,4 @@ Run `just test` for the Python and service suites.
 
 ## Rex session tooling
 
-The package also installs `rex-tab-title` (name an exact Rex tab), `rex-close` (prove ownership and close the conversation's own Rex block), and two agent hooks: `agent-wake-rex-session-start <claude|codex>` for SessionStart and `agent-wake-rex-title-stop [prompt]` for Claude's Stop and UserPromptSubmit. The Home Manager module sources the zsh tab titler unless `enableZshIntegration = false`. Pi users load `share/agent-wake/pi/agent-wake.ts` as an extension.
+The package also installs `rex-tab-title` (name an exact Rex tab), `rex-close` (prove ownership and close the conversation's own Rex block), and two agent hooks: `agent-wake-rex-session-start <claude|codex>` for SessionStart and `agent-wake-rex-title-stop [prompt]` for Claude's Stop and UserPromptSubmit. The Home Manager module sources the zsh tab titler unless `enableZshIntegration = false`. Pi users load `share/agent-wake/pi/agent-wake.ts` as an extension; it registers the session's inbox and turn hooks with Axon.
