@@ -46,7 +46,7 @@ The worker moves the wakes saved on the Mac into the service when it first start
 
 Agent Wake calls Axon through two commands and never the other way round:
 
-- `axon deliver AGENT SESSION --say TEXT --id WAKE_ID [--cwd DIR] [--resume]` sends a ready wake. Exit 0 marks the wake queued. Exit 75 means the conversation is busy and nothing was sent: the wake stays ready and the worker tries again 15 seconds later. Any other exit marks the wake uncertain with Axon's reason, and it is never sent again.
+- `axon deliver AGENT SESSION --say TEXT --id WAKE_ID [--cwd DIR] [--resume]` sends a ready wake. Exit 0 marks the wake queued. Exit 75 means the conversation is busy and nothing was sent: the wake stays ready and the worker tries again after 15 and 30 seconds, then once a minute. Any other exit marks the wake uncertain with Axon's reason, and it is never sent again.
 - `axon waiting AGENT SESSION [--kind TRIGGER]... [--keep-open]`, or `--clear`, tells Axon what the conversation still waits on. Agent Wake sends it on arm, ack, cancel, fire, timeout and transfer, and again for every waiting conversation when the worker starts. If the call fails, Agent Wake prints one warning line and the wake carries on.
 
 Axon parks a waiting tab, closes a Claude tab that has waited long enough and reopens the conversation when its wake fires. Arm with `--keep-open` to hold the tab. The turn hooks, the pending Rex sessions and the close timer are Axon's and are documented there.

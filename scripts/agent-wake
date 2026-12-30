@@ -1103,7 +1103,8 @@ def advance(path, now):
         job.update(phase=phase, error=error, resume_result=resume)
         if phase == "ready":
             job["send_retries"] = job.get("send_retries", 0) + 1
-            job["next_check"] = finished + 15  # no hook reports the turn's end: look again soon
+            # No hook reports the turn's end: look again soon, less often for a long turn.
+            job["next_check"] = finished + min(60, 15 * 2 ** min(job["send_retries"] - 1, 2))
         elif phase == "queued":
             job["queued_at"] = finished
         else:

@@ -182,15 +182,15 @@ class AxonTests(Base):
         self.assertTrue(self.queued()[0].endswith("--resume"))
         self.assertEqual(self.read(path)["resume_result"], "warning")
 
-    def test_a_busy_conversation_is_tried_again_within_fifteen_seconds(self):
+    def test_a_busy_conversation_is_tried_again_in_fifteen_seconds_then_up_to_a_minute(self):
         path = self.arm()
         self.answer(75, "Agent is busy or blocked")
-        for _ in range(8):
+        for wait in (15, 30, 60, 60, 60, 60, 60, 60):
             before = aw.time.time()
             aw.advance(path, (self.read(path).get("next_check") or 0) + 1)
             job = self.read(path)
             self.assertEqual((job["phase"], job["error"]), ("ready", "Agent is busy or blocked"))
-            self.assertLessEqual(job["next_check"] - before, 16)
+            self.assertTrue(wait <= job["next_check"] - before <= wait + 1)
         self.answer(0)
         aw.advance(path, job["next_check"] + 1)
         self.assertEqual((self.read(path)["phase"], len(self.queued())), ("queued", 9))

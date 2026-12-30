@@ -62,8 +62,11 @@ test("Rex Pi inbox targets its exact session and waits for approval to finish", 
       socket.end(JSON.stringify({ session, id: "ae123456", text: "Check the review", ...overrides }));
     });
     expect(await send({ session: "/sessions/different.jsonl" })).toBe("session-mismatch");
+    const probe = { idle: true, id: undefined, text: undefined };
+    expect(await send(probe)).toBe("idle");
     events.emit("agent-wake:approval", 1);
     expect(await send()).toBe("busy");
+    expect(await send(probe)).toBe("busy");
     expect(messages).toEqual([]);
     events.emit("agent-wake:approval", -1);
     expect(await send()).toBe("accepted");
