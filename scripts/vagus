@@ -741,6 +741,7 @@ def refresh(listed, marks, now, running):
     listed.clear()
     listed.update(found)
     for job in gone:
+        local_path(job["id"]).unlink(missing_ok=True)
         if job["phase"] == "waiting":
             waiting_changed(job)  # stopped or deleted in the table: its tab no longer waits
 

@@ -143,7 +143,7 @@ class SomaStoreTests(SomaBase):
                 self.edit(f"UPDATE wakes SET {change} WHERE id = '{path.stem}'")
                 (self.bin / "axon.log").unlink()
                 aw.refresh(listed, marks, 2000, {})
-                self.assertEqual(listed, {})
+                self.assertEqual((listed, list((self.state / "local").iterdir())), ({}, []))
                 self.assertEqual(self.axon("waiting"), ["waiting codex thread-1 --source vagus --clear"])
                 self.fire()
                 aw.advance(path, time.time() + 999)
