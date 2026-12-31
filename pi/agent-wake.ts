@@ -46,8 +46,9 @@ export default function agentWake(pi: ExtensionAPI) {
           if (!active || request.session !== session || ctx.sessionManager.getSessionFile() !== session) {
             socket.end("session-mismatch\n");
           } else if (request.idle === true) {
-            // Axon asks before it closes this tab to reopen the session elsewhere.
-            socket.end(approvals || wakeStarting || !ctx.isIdle() ? "busy\n" : "idle\n");
+            // Axon asks which Pi has this session open, on which model, and whether it may be closed.
+            const state = approvals || wakeStarting || !ctx.isIdle() ? "busy" : "idle";
+            socket.end(`${state} ${process.pid} ${ctx.model?.id ?? ""}\n`);
           } else if (request.id === undefined && request.text === undefined) {
             socket.end("ready\n");
           } else if (typeof request.id !== "string" || !/^[0-9a-f]{8}$/.test(request.id)

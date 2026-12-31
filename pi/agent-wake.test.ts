@@ -47,7 +47,7 @@ test("Rex Pi inbox targets its exact session and waits for approval to finish", 
     sendUserMessage: (message: string) => messages.push(message),
   } as any);
   const session = "/sessions/exact.jsonl";
-  const ctx = { mode: "tui", isIdle: () => true,
+  const ctx = { mode: "tui", isIdle: () => true, model: { id: "deep/seek" },
     sessionManager: { getSessionId: () => "exact", getSessionFile: () => session } };
   try {
     await handlers.get("session_start")({}, ctx);
@@ -63,10 +63,10 @@ test("Rex Pi inbox targets its exact session and waits for approval to finish", 
     });
     expect(await send({ session: "/sessions/different.jsonl" })).toBe("session-mismatch");
     const probe = { idle: true, id: undefined, text: undefined };
-    expect(await send(probe)).toBe("idle");
+    expect(await send(probe)).toBe(`idle ${process.pid} deep/seek`);
     events.emit("agent-wake:approval", 1);
     expect(await send()).toBe("busy");
-    expect(await send(probe)).toBe("busy");
+    expect(await send(probe)).toBe(`busy ${process.pid} deep/seek`);
     expect(messages).toEqual([]);
     events.emit("agent-wake:approval", -1);
     expect(await send()).toBe("accepted");
