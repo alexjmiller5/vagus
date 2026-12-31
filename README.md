@@ -55,12 +55,15 @@ A worker that starts with the address set moves the wakes saved in this Mac's fi
 
 ## Delivery and Rex tabs
 
-Vagus calls Axon through two commands and never the other way round:
+Vagus calls Axon through three commands and never the other way round:
 
-- `axon deliver AGENT SESSION --say TEXT --id WAKE_ID [--cwd DIR] [--resume]` sends a ready wake. Exit 0 marks the wake queued. Exit 75 means the conversation is busy and nothing was sent: the wake stays ready and the worker tries again after 15 and 30 seconds, then once a minute. Any other exit marks the wake uncertain with Axon's reason, and it is never sent again.
+- `axon deliver AGENT SESSION --say TEXT --id WAKE_ID [--cwd DIR] [--resume]` sends a ready wake. Exit 0 marks the wake queued. Exit 75 means the conversation is busy and nothing was sent: the wake stays ready and the worker tries again after 15 and 30 seconds, then once a minute. Exit 4 means the conversation cannot be resumed: see `axon route` below. Any other exit marks the wake uncertain with Axon's reason, and it is never sent again.
+- `axon route --conversation AGENT SESSION --key wake-WAKE_ID --say TEXT` hands over the message of a wake whose conversation is gone: Axon gives it to the open task that lists the conversation, or drops it when there is none. The wake is then `rerouted`. If Axon refuses, for example on a Mac without its daemon, the wake is uncertain.
 - `axon waiting AGENT SESSION --source vagus [--kind TRIGGER]... [--keep-open]`, or `--clear`, tells Axon what the conversation still waits on. Vagus sends it on arm, ack, cancel, fire, timeout and transfer, and again for every waiting conversation when the worker starts. If the call fails, Vagus prints one warning line and the wake carries on.
 
-Axon parks a waiting tab, closes a Claude tab that has waited long enough and reopens the conversation when its wake fires. Arm with `--keep-open` to hold the tab. The turn hooks, the Rex tab helpers and the close timer are Axon's and are documented there.
+Axon closes a Claude tab that has waited long enough and reopens the conversation when its wake fires. Arm with `--keep-open` to hold the tab. The turn hooks, the Rex tab helpers and the close timer are Axon's and are documented there.
+
+A delivered or uncertain wake that nobody acknowledged for a day is marked `cleared` once its work is closed. `VAGUS_DONE_CHECK` decides that: the worker runs it hourly with the agent and session as `$1` and `$2`, and exit 0 means nothing is open. Without it these wakes stay listed.
 
 Claude and Pi wakes can only be armed inside a Rex pane (`REX_BLOCK`); Codex wakes need its thread ID.
 
@@ -72,6 +75,7 @@ Claude and Pi wakes can only be armed inside a Rex pane (`REX_BLOCK`); Codex wak
 
 - `VAGUS_LAPTOP_HOST` supplies a default SSH host for `laptop`.
 - `VAGUS_UNLOCK_CHECK` is a local command whose exit status is zero when unlocked.
+- `VAGUS_DONE_CHECK` is a local command, given an agent and session, whose exit status is zero when that conversation has no open work.
 - `VAGUS_TRIGGER_ALIASES` maps extra trigger names to the built-in ones as a JSON object, such as `{"op-unlock": "unlock"}`.
 - `VAGUS_AXON_COMMAND` is a JSON argument array that runs Axon. The default is `["axon"]`.
 - `VAGUS_REX_OWNER_COMMAND` accepts a JSON argument array for a Rex disk-watch ownership adapter.

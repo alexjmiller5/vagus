@@ -164,11 +164,14 @@ test('finished wakes are removed after 30 days, open and uncertain ones never', 
 		['aaaaaaaa', 'acknowledged'],
 		['bbbbbbbb', 'waiting'],
 		['cccccccc', 'uncertain'],
-		['dddddddd', 'queued']
+		['dddddddd', 'queued'],
+		['eeeeeeee', 'rerouted'],
+		['ffffffff', 'cleared'],
+		['99999999', 'closed']
 	])
 		await call('PUT', `/v1/wakes/${id}`, { v: 0, job: job(id, { phase }) });
 	sqlite.query("UPDATE wakes SET updated_at = ? WHERE id != 'dddddddd'").run(old);
-	expect(await prune(env.DB, Date.now())).toBe(1);
+	expect(await prune(env.DB, Date.now())).toBe(4);
 	expect((await call('GET', '/v1/wakes')).wakes.map((w) => w.job.id)).toEqual([
 		'bbbbbbbb',
 		'cccccccc',

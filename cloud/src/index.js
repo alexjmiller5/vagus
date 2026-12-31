@@ -4,7 +4,7 @@
 
 const DAY = 86_400_000;
 const ACTIVE = ['waiting', 'ready', 'sending'];
-const FINISHED = ['acknowledged', 'cancelled', 'queued'];
+const FINISHED = ['acknowledged', 'cancelled', 'queued', 'rerouted', 'cleared', 'closed', 'superseded'];
 const TOUCHABLE = ['checked_at', 'next_check', 'last_ok_at'];
 const KEEP_DAYS = 30;
 const MAX_BODY = 100_000;

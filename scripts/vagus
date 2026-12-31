@@ -14,8 +14,7 @@ gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
 
 The managed login worker checks saved wakes. A ready wake is sent with
 `axon deliver`, and `axon waiting` tells Axon what each conversation still waits
-on: Axon types into the exact native conversation, parks its Rex tab while it
-waits, closes a Claude tab left waiting and reopens the conversation when the
+on: Axon types into the exact native conversation, closes a Claude tab left waiting and reopens the conversation when the
 wake fires. `--keep-open` holds the tab. VAGUS_AXON_COMMAND (a JSON
 argument list, default ["axon"]) names the Axon command. The session-bound disk
 watch runs as its own launchd job until its Rex block closes.
@@ -165,6 +164,17 @@ def axon_deliver(job, text):
     except subprocess.TimeoutExpired:
         return 1, "Axon timed out after launch"
     return result.returncode, (result.stderr.strip().splitlines() or [None])[-1]
+
+
+def hand_over(job):
+    """The conversation is gone: Axon gives the message to its open task, or drops it when that is closed."""
+    env = os.environ | job["env"]
+    argv = [*json.loads(env.get(AXON) or '["axon"]'), "route", "--conversation", job["agent"], job["agent_session"],
+            "--key", f"wake-{job['id']}", f"--say={fired_text(job)}"]
+    try:
+        return subprocess.run(argv, env=env, capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def deliver(job, text, sleep, attempts=30):
@@ -427,6 +437,7 @@ def cancel(job_id):
 # One supervisor owns deliveries. CLI updates serialize with the worker's
 # short state transactions, while transport calls run outside that lock.
 HISTORY_SECONDS = 30 * 86400
+UNHANDLED_SECONDS = 86400  # how long a delivered wake may go without an ack before its work is checked
 
 
 def write_record(path, data):
@@ -773,12 +784,14 @@ def waiting_changed(job, arm=False):
         print("vagus: could not update the Rex waiting tab", file=sys.stderr)
 
 
-def wake_text(job):
+def fired_text(job):
     if job.get("timed_out"):
-        text = f"vagus: gave up waiting for {describe(job)}."
-    else:
-        text = message(job, job.get("detail"))
-    return f"{text} After handling this wake, run `vagus ack {job['id']}`."
+        return f"vagus: gave up waiting for {describe(job)}."
+    return message(job, job.get("detail"))
+
+
+def wake_text(job):
+    return f"{fired_text(job)} After handling this wake, run `vagus ack {job['id']}`."
 
 
 def send_saved(job):
@@ -788,6 +801,8 @@ def send_saved(job):
         return "queued", None, ("warning" if reason else "requested") if job.get("resume") else None
     if code == 75:
         return "ready", reason or "Agent is busy or blocked", None
+    if code == 4 and hand_over(job):
+        return "rerouted", reason, None
     return "uncertain", reason or f"Axon deliver exited {code}", None
 
 
@@ -834,6 +849,8 @@ def advance(path, now):
             job["next_check"] = finished + min(60, 15 * 2 ** min(job["send_retries"] - 1, 2))
         elif phase == "queued":
             job["queued_at"] = finished
+        elif phase == "rerouted":
+            job["finished_at"] = finished
         else:
             job["uncertain_at"] = finished
         write_record(path, job)
@@ -893,6 +910,10 @@ def worker(once=False):
                     last_heartbeat = now
                 if now - last_pruned >= 3600:
                     prune_history(now)
+                    try:
+                        clear_finished(now)
+                    except (Unreachable, Conflict) as error:
+                        print(f"vagus: {error}", file=sys.stderr, flush=True)
                     last_pruned = now
                 if cloud():
                     last_sync = cloud_round(now, last_sync, marks, {path.stem for path in running})
@@ -943,6 +964,33 @@ def prune_history(now):
             finished = job.get("finished_at") or job.get("acknowledged_at") or job.get("queued_at")
             if finished is not None and now - finished >= HISTORY_SECONDS:
                 path.unlink()
+
+
+def clear_finished(now):
+    """Close this Mac's delivered or uncertain wakes that nobody acknowledged once their work is closed.
+    VAGUS_DONE_CHECK gets the agent and session as $1 and $2 and exits 0 when it is."""
+    command = os.environ.get("VAGUS_DONE_CHECK")
+    if not command:
+        return
+    if cloud():
+        query = urlencode({"host": this_host(), "phases": "queued,uncertain"})
+        found = cloud_call("GET", f"/v1/wakes?{query}")[1]["wakes"]
+        VERSIONS.update((entry["job"]["id"], entry["v"]) for entry in found)
+        jobs = [(STATE / f"{entry['job']['id']}.json", entry["job"]) for entry in found]
+    else:
+        jobs = list(saved_jobs())
+    done = {}
+    for path, job in jobs:
+        since = job.get("queued_at") or job.get("uncertain_at")
+        if job.get("phase") not in ("queued", "uncertain") or since is None or now - since < UNHANDLED_SECONDS:
+            continue
+        who = (job["agent"], job["agent_session"])
+        if who not in done:
+            result = sh(job, ["/bin/sh", "-c", command, "vagus", *who], env=dict(os.environ))
+            done[who] = bool(result and result.returncode == 0)
+        if done[who]:
+            with store_lock():
+                write_record(path, job | {"phase": "cleared", "finished_at": now})
 
 
 def launchd_labels(timeout=4):

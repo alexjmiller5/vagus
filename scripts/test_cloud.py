@@ -43,7 +43,8 @@ class Service(http.server.BaseHTTPRequestHandler):
             found = [{"v": v, "job": {k: x for k, x in job.items() if k != "env" or "slim" not in query}}
                      for _, (v, job) in sorted(wakes.items())
                      if all(job.get(column) == query[name] for name, column in
-                            (("host", "host"), ("agent", "agent"), ("session", "agent_session")) if name in query)]
+                            (("host", "host"), ("agent", "agent"), ("session", "agent_session")) if name in query)
+                     and ("phases" not in query or job.get("phase") in query["phases"].split(","))]
             return self.answer(200, {"wakes": found})
         if wake and self.command == "GET":
             if wake[1] not in wakes:
@@ -223,6 +224,17 @@ class CloudStoreTests(CloudBase):
         aw.cloud_sync()
         aw.advance(path, self.read(path)["armed"] + 1)
         self.assertEqual((self.read(path)["phase"], aw.MIRROR), ("queued", {}))
+
+    def test_the_worker_clears_a_delivered_wake_once_its_work_is_closed(self):
+        path = self.arm()
+        self.flag.touch()
+        aw.worker(once=True)
+        self.assertEqual(self.read(path)["phase"], "queued")
+        self.service.wakes[path.stem][1]["queued_at"] = 1
+        aw.MIRROR = {}
+        with patch.dict(os.environ, {"VAGUS_DONE_CHECK": "true"}):
+            aw.clear_finished(time.time())
+        self.assertEqual(self.read(path)["phase"], "cleared")
 
     def test_arming_fails_plainly_when_the_service_is_down_or_refuses_the_token(self):
         self.service.down = True

@@ -26,6 +26,7 @@ _loader.exec_module(aw)
 FAKE_AXON = """#!/bin/sh
 d="$(dirname "$0")"
 echo "${REX_BLOCK:-no-pane} $*" >> "$d/axon.log"
+[ "$1" = route ] && exit "$(cat "$d/axon-route-exit" 2>/dev/null || echo 0)"
 [ "$1" = deliver ] || exit "$(cat "$d/axon-tab-exit" 2>/dev/null || echo 0)"
 [ -f "$d/axon-reason" ] && cat "$d/axon-reason" >&2
 exit "$(cat "$d/axon-exit" 2>/dev/null || echo 0)"
@@ -171,7 +172,37 @@ class AxonTests(Base):
         aw.advance(path, job["next_check"] + 1)
         self.assertEqual((self.read(path)["phase"], len(self.queued())), ("queued", 9))
 
+    def test_a_wake_whose_conversation_is_gone_goes_to_its_task(self):
+        path = self.arm("--say", "Go on")
+        self.answer(4, "cannot be resumed")
+        aw.advance(path, self.read(path)["armed"] + 1)
+        job = self.read(path)
+        self.assertEqual((job["phase"], job["next_check"]), ("rerouted", None))
+        self.assertGreater(job["finished_at"], 0)
+        self.assertEqual(self.axon("route"), [  # no ack: the new agent does not own the wake
+            f"route --conversation codex thread-1 --key wake-{job['id']} --say=Go on"])
+
+    def test_only_unhandled_wakes_with_closed_work_are_cleared(self):
+        self.state.mkdir(exist_ok=True)
+        day = 86400
+        for wake, session, fields in (
+                ("aaaaaaaa", "done", {"phase": "queued", "queued_at": 1}),
+                ("bbbbbbbb", "done", {"phase": "uncertain", "uncertain_at": 1}),
+                ("cccccccc", "open", {"phase": "queued", "queued_at": 1}),
+                ("dddddddd", "done", {"phase": "queued", "queued_at": 2}),
+                ("eeeeeeee", "done", {"phase": "waiting", "queued_at": 1})):
+            (self.state / f"{wake}.json").write_text(json.dumps(
+                self.job("cmd", ["true"]) | {"id": wake, "agent_session": session} | fields))
+        phases = lambda: [self.read(path)["phase"] for path in sorted(self.state.glob("*.json"))]
+        before = phases()
+        aw.clear_finished(day + 1)  # no check configured
+        self.assertEqual(phases(), before)
+        with patch.dict(os.environ, {"VAGUS_DONE_CHECK": '[ "$1 $2" = "codex done" ]'}):
+            aw.clear_finished(day + 1)
+        self.assertEqual(phases(), ["cleared", "cleared", "queued", "queued", "waiting"])
+
     def test_cannot_resume_and_uncertain_are_never_sent_again(self):
+        (self.bin / "axon-route-exit").write_text("1")  # no Axon daemon on this Mac
         for code, reason in ((4, "codex conversation x cannot be resumed on this Mac"), (1, "Codex queue exited 1"),
                              (2, "usage")):
             with self.subTest(code):
