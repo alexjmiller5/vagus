@@ -9,6 +9,6 @@
 	// Removes wakes that finished more than 30 days ago.
 	"triggers": { "crons": ["23 4 * * *"] },
 	"d1_databases": [
-		{ "binding": "DB", "database_name": "vagus", "database_id": "075f4196-1ffe-4d77-a2de-8250cee9734f" }
+		{ "binding": "DB", "database_name": "vagus", "database_id": "6b24c2b2-ebb9-4ed5-891d-f7b6b6e65413" }
 	]
 }
