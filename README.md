@@ -23,35 +23,28 @@ vagus ack WAKE_ID
 | `gh-run <owner/repo> <run id>` | the GitHub Actions run finished |
 | `cmd "<shell command>"` | the command exits 0 |
 
-`--say TEXT` replaces the default message, `--every SECONDS` and `--for HOURS` set the check interval and the deadline, `--resume` asks Codex to resume the thread, `--keep-open` holds the tab. `vagus cancel WAKE_ID` stops a wake, `vagus transfer WAKE_ID --from-agent AGENT --from-session ID` moves an unsent wake to the calling conversation, and `vagus doctor` adds leftover logs and each Mac's last contact to the status list. `vagus watch-disk [GiB]` keeps a Codex conversation informed about low disk space until its Rex block closes.
+`--say TEXT` replaces the default message, `--every SECONDS` and `--for HOURS` set the check interval and the deadline, `--resume` asks Codex to resume the thread, `--keep-open` holds the tab. `vagus cancel WAKE_ID` stops a wake, `vagus transfer WAKE_ID --from-agent AGENT --from-session ID` moves an unsent wake to the calling conversation, and `vagus doctor` adds leftover logs to the status list. `vagus watch-disk [GiB]` keeps a Codex conversation informed about low disk space until its Rex block closes.
 
 Wake records default to `$XDG_STATE_HOME/vagus` or `~/.local/state/vagus`. Keep the same state directory when changing how Vagus is installed.
 
 ## One list for every Mac
 
-By default each Mac keeps its own wakes in files. Set `VAGUS_URL` and the wakes are kept by the Vagus service in `cloud/` (a Cloudflare Worker with a D1 database) in place of those files:
+By default each Mac keeps its own wakes in files. With [Soma](https://github.com/alexjmiller5/soma) installed, set `VAGUS_SOMA_COMMAND` and the wakes are rows of its `wakes` table in place of those files:
 
-- Every Mac sees the same list in `vagus status`, with the Mac that hosts each wake.
-- A Mac's worker checks and delivers the wakes of the conversations it hosts. Nothing is lost when a Mac is wiped or replaced.
+- Every Mac sees the same list in `vagus status`, with the Mac that hosts each wake. Any app that shows Soma tables shows the wakes too.
+- A Mac's worker checks and delivers the wakes of the conversations it hosts. It notices a change made in the table within 15 seconds. Setting a wake's `phase` to `cancelled`, or deleting its row, stops it.
 - A conversation resumed on another Mac brings its open wakes along. A wake cannot follow a conversation that exists on no other Mac.
-- While the service is unreachable, no wake can be armed, acknowledged or listed. A worker keeps checking and delivering the wakes it already holds and saves the results when the service answers again.
+- Vagus writes to the local Soma replica, so wakes work offline and need no credential of their own. Soma syncs them.
+- Only real changes are saved: armed, fired, delivered, handled, a new error. Check times, retry counts and the caller's environment stay in `local/` under the state directory of the Mac that hosts the wake. If they are lost, the wake is checked at once with the worker's environment.
 
 The session-bound disk watch stays in local files either way.
 
-To run the service: create the D1 database, put its ID in `cloud/wrangler.jsonc`, then `just migrate` and `just deploy`. Enroll each Mac with its own token and store it where only that Mac's user can read it:
+Create the table once with `vagus create-table`, let Soma sync it, then set for both the CLI and the worker (the Home Manager module's `environment` option does this):
 
-```sh
-cd cloud && ../scripts/client-token.py my-mac            # prints the token once
-cd cloud && ../scripts/client-token.py my-mac --revoke
-```
-
-Then set, for both the CLI and the worker (the Home Manager module's `environment` option does this):
-
-- `VAGUS_URL`: the service's address.
-- `VAGUS_TOKEN_COMMAND`: a JSON argument array that prints this Mac's token, or `VAGUS_TOKEN` for the token itself. The token is never copied into a wake.
+- `VAGUS_SOMA_COMMAND`: a JSON argument array that runs Soma, such as `["soma"]`.
 - `VAGUS_HOST`: this Mac's name in the list. The default is its host name.
 
-A worker that starts with the address set moves the wakes saved in this Mac's files into the service and keeps the files in `migrated/` under the state directory. `vagus migrate` does the same by hand. `vagus doctor` shows when each Mac's worker last asked the service.
+A worker that starts with the command set moves the wakes saved in this Mac's files into Soma and keeps the files in `migrated/` under the state directory. `vagus migrate` does the same by hand.
 
 ## Delivery and Rex tabs
 
@@ -69,7 +62,7 @@ Claude and Pi wakes can only be armed inside a Rex pane (`REX_BLOCK`); Codex wak
 
 ## A resumed conversation
 
-`vagus resume-context` prints what a conversation that just started or resumed should know: the wakes whose delivery to it is uncertain. With the service it first brings the conversation's open wakes to this Mac. It prints nothing when there is nothing to say. Register it on `SessionStart` for Claude and Codex. Pi loads `share/vagus/pi/vagus.ts` from the package as an extension, which adds the same text to the first prompt of a session (the Home Manager option `services.vagus.piExtension` is its path).
+`vagus resume-context` prints what a conversation that just started or resumed should know: the wakes whose delivery to it is uncertain. With Soma it first brings the conversation's open wakes to this Mac. It prints nothing when there is nothing to say. Register it on `SessionStart` for Claude and Codex. Pi loads `share/vagus/pi/vagus.ts` from the package as an extension, which adds the same text to the first prompt of a session (the Home Manager option `services.vagus.piExtension` is its path).
 
 ## Integration settings
 

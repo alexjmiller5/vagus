@@ -269,13 +269,13 @@ class AxonTests(Base):
         self.assertEqual(errors.getvalue(), "vagus: could not update the Rex waiting tab\n" * 2)
         self.assertEqual(self.read(path)["phase"], "cancelled")
 
-    def test_a_wake_keeps_the_callers_settings_but_never_the_service_token(self):
-        with patch.dict(os.environ, {"VAGUS_UNLOCK_CHECK": "true", "VAGUS_TOKEN": "not-kept", "UNRELATED": "x"}):
+    def test_a_wake_keeps_only_the_callers_settings(self):
+        with patch.dict(os.environ, {"VAGUS_UNLOCK_CHECK": "true", "UNRELATED": "x"}):
             with redirect_stdout(io.StringIO()):
                 aw.main(["unlock"])
         env = self.read(next(self.state.glob("*.json")))["env"]
         self.assertEqual(env["VAGUS_UNLOCK_CHECK"], "true")
-        self.assertFalse({"VAGUS_TOKEN", "UNRELATED"} & set(env))
+        self.assertNotIn("UNRELATED", env)
 
     def test_records_saved_with_the_old_delivery_fields_still_work(self):
         path = self.arm()

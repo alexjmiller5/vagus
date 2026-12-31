@@ -6,7 +6,7 @@
     vagus doctor
     vagus ack ID | cancel ID | transfer ID --from-agent AGENT --from-session ID
     vagus watch-disk [GiB] [--block REX_BLOCK] [--every SECONDS]
-    vagus migrate
+    vagus create-table | migrate
     vagus resume-context
 
 Triggers: laptop [host] | unlock | mini-screen | disk [GB] |
@@ -19,15 +19,16 @@ wake fires. `--keep-open` holds the tab. VAGUS_AXON_COMMAND (a JSON
 argument list, default ["axon"]) names the Axon command. The session-bound disk
 watch runs as its own launchd job until its Rex block closes.
 
-With VAGUS_URL set, managed wakes are kept by that Vagus service in
-place of files on this Mac: every Mac sees one list, and each Mac's worker checks
-and delivers the wakes of the conversations it hosts.
+With VAGUS_SOMA_COMMAND set (a JSON argument list, such as ["soma"]), managed
+wakes are rows of the `wakes` table in Soma in place of files on this Mac: every
+Mac sees one list, and each Mac's worker checks and delivers the wakes of the
+conversations it hosts. `vagus create-table` makes that table, once.
 """
 
 import argparse
 import concurrent.futures
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import fcntl
 import json
 import math
@@ -40,12 +41,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
-import urllib.error
-from urllib.parse import urlencode
-import urllib.request
 
 STATE = Path(os.environ.get("VAGUS_STATE_DIR") or
              Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "vagus")
@@ -327,9 +324,9 @@ def submit(job_file):
 
 
 def wake_env():
-    """What a wake keeps of the caller's environment for its checks and its delivery. Never the service token."""
+    """What a wake keeps of the caller's environment for its checks and its delivery."""
     env = {k: v for k, v in os.environ.items()
-           if (k in ENV_KEYS or k.startswith(ENV_PREFIXES)) and k != "VAGUS_TOKEN"}
+           if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
     env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
     return env
 
@@ -441,12 +438,16 @@ UNHANDLED_SECONDS = 86400  # how long a delivered wake may go without an ack bef
 
 
 def write_record(path, data):
-    wake = cloud_wake(path)
+    wake = soma_wake(path)
     if wake and isinstance(data, dict) and data.get("phase"):
-        cloud_write(wake, data)
+        soma_write(wake, data)
         if path.exists():
-            set_aside(path)  # saved here before this Mac used the service
+            set_aside(path)  # saved here before this Mac used Soma
         return
+    write_file(path, data)
+
+
+def write_file(path, data):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as staging:
         temporary = Path(staging.name)
         try:
@@ -467,9 +468,9 @@ def store_lock():
 
 
 def read_record(path):
-    wake = cloud_wake(path)
+    wake = soma_wake(path)
     if wake and not path.exists():
-        return cloud_read(wake)
+        return soma_read(wake)
     return read_file(path)
 
 
@@ -487,11 +488,6 @@ def due_jobs(now, seen):
     """(next_check, path) of every wake due for a worker step. `seen` keeps the
     stat signature of files that cannot become due as they are (finished wakes,
     foreign files), so an idle pass reads only the live ones."""
-    if cloud():
-        with MIRROR_LOCK:
-            return sorted((job["next_check"], STATE / f"{wake}.json") for wake, job in (MIRROR or {}).items()
-                          if job.get("phase") in ("ready", "waiting") and job.get("next_check") is not None
-                          and job["next_check"] <= now)
     due, present = [], set()
     with os.scandir(STATE) as entries:
         for entry in entries:
@@ -520,187 +516,202 @@ def due_jobs(now, seen):
     return sorted(due)
 
 
-def saved_jobs(owner=None, slim=False):
-    """(path, record) of every wake; with `owner`, only that conversation's.
-    A `slim` record lacks its environment and must not be written back."""
+def file_jobs():
     for path in sorted(STATE.glob("*.json")):
         row = read_file(path)
-        if (row and row.get("id") == path.stem and canonical_trigger(row.get("trigger")) in (*TRIGGERS, "watch-disk")
-                and (not owner or (row.get("agent"), row.get("agent_session")) == tuple(owner))):
+        if row and row.get("id") == path.stem and canonical_trigger(row.get("trigger")) in (*TRIGGERS, "watch-disk"):
             yield path, row
-    if cloud():
-        yield from cloud_jobs(owner, slim)
 
 
-# With VAGUS_URL set the service keeps every managed wake and this Mac only
-# checks and delivers the ones it hosts. A record still has a path, which names
-# it; no file is behind it. Writes carry the version they replace.
+def saved_jobs(owner=None):
+    """(path, record) of every wake; with `owner`, only that conversation's."""
+    for path, row in file_jobs():
+        if not owner or (row.get("agent"), row.get("agent_session")) == tuple(owner):
+            yield path, row
+    if soma():
+        since = datetime.fromtimestamp(time.time() - LISTED_DAYS * 86400, timezone.utc).strftime("%Y-%m-%d")
+        where = f"(phase IN ('waiting', 'ready', 'queued', 'uncertain') OR created_at >= {quoted(since)})"
+        if owner:
+            where += f" AND agent = {quoted(owner[0])} AND agent_session = {quoted(owner[1])}"
+        for job in soma_jobs(where):
+            yield STATE / f"{job['id']}.json", job
+
+
+# With VAGUS_SOMA_COMMAND set, managed wakes are rows of the `wakes` table in the
+# local Soma replica, which Soma syncs to every Mac. A record still has a path,
+# which names it; no file is behind it. What changes on every check, and the
+# caller's environment, stay on the Mac that hosts the wake, in STATE/local.
+# shortcut: two Macs changing one wake within Soma's sync delay both proceed,
+# worst case a double delivery; add a check at the hub if that ever happens.
 ON_A_WORKER = ("waiting", "ready", "sending")
-BOOKKEEPING = {"checked_at", "next_check", "last_ok_at"}
-TOUCH_SECONDS = 300  # how stale a wake's saved check times may get
-SYNC_SECONDS = 30  # how soon this worker sees a change made on another Mac
-VERSIONS = {}  # wake id -> version this process last read or wrote
-MIRROR = None  # worker only: the wakes this Mac hosts, by id
-MIRROR_LOCK = threading.RLock()
-UNSAVED = set()  # worker only: wakes whose check times are newer than the service's
-UNSENT = set()  # worker only: wakes whose last change the service has not accepted yet
-TOUCHED = {}  # worker only: wake id -> when its check times were last saved
-TOKEN = []
-PATIENCE = [10]  # seconds to wait for the service
+LOCAL = ("env", "checked_at", "next_check", "last_ok_at", "sending_at", "send_retries")
+LIST_SECONDS = 15  # how soon the worker sees a change made on another Mac or in the table
+LISTED_DAYS = 30  # how long a finished wake stays in `vagus status`
+SAVED = {}  # wake id -> the row this process last read or wrote
+PHASES = {
+    "waiting": "Still checking its condition.",
+    "ready": "Fired; the message is not delivered yet.",
+    "queued": "Delivered; the agent has not acknowledged it.",
+    "acknowledged": "The agent handled it.",
+    "cancelled": "Stopped before the agent handled it.",
+    "uncertain": "The message may or may not have arrived. It is never sent again by itself.",
+    "rerouted": "The conversation was gone, so its open task got the message.",
+    "cleared": "Closed because nothing was left to do.",
+}
+# job field: (column, Soma type, description)
+COLUMNS = {
+    "phase": ("phase", f"select!({'|'.join(PHASES)})", "Where the wake is in its life."),
+    "agent": ("agent", "select!(claude|codex|pi)", "Agent whose conversation gets the message."),
+    "agent_session": ("agent_session", "text!", "The agent's own ID of the conversation that waits."),
+    "host": ("host", "text!", "Mac that checks and delivers the wake."),
+    "say": ("message", "text", "Message to send when it fires; blank sends a default one."),
+    "deadline": ("deadline_at", "datetime", "When Vagus gives up waiting and tells the conversation so."),
+    "detail": ("detail", "text", "What the check reported when it fired."),
+    "error": ("error", "text", "Last problem checking or delivering it."),
+    "ready_at": ("ready_at", "datetime", "When it fired or timed out."),
+    "queued_at": ("queued_at", "datetime", "When the message was delivered."),
+    "acknowledged_at": ("acknowledged_at", "datetime", "When the agent said it handled the wake."),
+    "uncertain_at": ("uncertain_at", "datetime", "When its delivery became uncertain."),
+    "finished_at": ("finished_at", "datetime", "When it was cancelled, rerouted or cleared."),
+    "trigger": ("trigger", "text!", "Kind of condition, as named on the command line."),
+    "args": ("args", "json!", "Arguments of the condition, a JSON list."),
+    "every": ("every_seconds", "number!", "Seconds between checks."),
+    "cwd": ("directory", "text", "Folder a shell command condition runs in."),
+    "keep_open": ("keep_open", "bool", "1 when the conversation's tab must stay open while it waits."),
+    "resume": ("resume", "bool", "1 when Codex is asked to resume the thread after delivery."),
+    "resume_result": ("resume_result", "text", "What came of that request."),
+    "timed_out": ("timed_out", "bool", "1 when the deadline passed before the condition was met."),
+    "armed": ("created_at", None, None),  # Soma gives every table this one
+}
+ROW_KEYS = ("waiting_for", *(column for column, _, _ in COLUMNS.values()))
 
 
 class Unreachable(OSError):
-    """The service did not answer, or this Mac has no working token for it."""
+    """Soma did not take or answer a statement."""
 
 
-class Conflict(OSError):
-    """Another process changed the wake after this one read it."""
-
-
-def cloud():
-    return (os.environ.get("VAGUS_URL") or "").rstrip("/")
+def soma():
+    return json.loads(os.environ.get("VAGUS_SOMA_COMMAND") or "[]")
 
 
 def this_host():
     return os.environ.get("VAGUS_HOST") or socket.gethostname().split(".")[0]
 
 
-def cloud_call(method, path, body=None):
-    if not TOKEN:
-        try:
-            TOKEN.append(os.environ.get("VAGUS_TOKEN") or subprocess.run(
-                json.loads(os.environ["VAGUS_TOKEN_COMMAND"]), capture_output=True, text=True,
-                timeout=5, check=True).stdout.strip())
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            raise Unreachable("could not read this Mac's Vagus token: set VAGUS_TOKEN or "
-                              f"VAGUS_TOKEN_COMMAND, a JSON argument list ({type(error).__name__})") from None
-    request = urllib.request.Request(
-        cloud() + path, method=method, data=None if body is None else json.dumps(body).encode(),
-        headers={"authorization": f"Bearer {TOKEN[0]}", "content-type": "application/json", "user-agent": "vagus"})
+def soma_run(*args):
     try:
-        try:
-            with urllib.request.urlopen(request, timeout=PATIENCE[0]) as reply:
-                return reply.status, json.load(reply)
-        except urllib.error.HTTPError as error:
-            if error.code not in (404, 409):
-                raise Unreachable(f"the Vagus service answered HTTP {error.code}") from None
-            return error.code, json.load(error)
-    except Unreachable:
-        raise
-    except (OSError, ValueError) as error:
-        raise Unreachable(f"the Vagus service is unreachable ({type(error).__name__})") from None
+        result = subprocess.run([*soma(), *args], capture_output=True, text=True, timeout=75)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Unreachable(f"could not run Soma ({type(error).__name__})") from None
+    if result.returncode:
+        raise Unreachable(f"Soma refused: {(result.stderr.strip().splitlines() or ['no reason given'])[-1][:300]}")
+    return result.stdout
 
 
-def cloud_wake(path):
-    """The wake ID when `path` names a managed record that the service keeps."""
-    return path.stem if cloud() and re.fullmatch(r"[0-9a-f]{8}\.json", path.name) else None
+def soma_sql(statement):
+    try:
+        return json.loads(soma_run("sql", statement))
+    except ValueError:
+        raise Unreachable("Soma gave no JSON answer") from None
 
 
-def copy_of(job):
-    return json.loads(json.dumps(job))
+def quoted(value):
+    if value is None:
+        return "NULL"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return "'" + str(value).replace("\0", "").replace("'", "''") + "'"
 
 
-def cloud_read(wake):
-    with MIRROR_LOCK:
-        if MIRROR is not None and wake in MIRROR:
-            return copy_of(MIRROR[wake])
-    status, found = cloud_call("GET", f"/v1/wakes/{wake}")
-    if status != 200:
-        return None
-    VERSIONS[wake] = found["v"]
-    return found["job"]
+def is_time(field):
+    return field == "armed" or COLUMNS[field][1] == "datetime"
 
 
-def cloud_write(wake, job, resend=False):
-    if "env" not in job:
-        raise ValueError("a wake listed without its environment cannot be saved")
+def to_row(job):
+    """The job's shared fields as columns. A send in progress is this Mac's business."""
+    row = {"waiting_for": describe(job)}
+    for field, (column, kind, _) in COLUMNS.items():
+        value = job.get(field)
+        if value is not None and is_time(field):
+            value = datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="milliseconds")[:-6] + "Z"
+        elif kind == "json!":
+            value = json.dumps(value)
+        elif kind == "bool":
+            value = 1 if value else None
+        row[column] = "ready" if field == "phase" and value == "sending" else value
+    return row
+
+
+def from_row(row):
+    job = {"id": row["id"]}
+    for field, (column, kind, _) in COLUMNS.items():
+        value = row[column]
+        if value is not None and is_time(field):
+            value = round(datetime.fromisoformat(value).timestamp(), 3)
+        elif kind == "json!":
+            value = json.loads(value)
+        elif kind == "bool":
+            value = bool(value)
+        job[field] = value
+    if job["host"] == this_host() and job["phase"] in ON_A_WORKER:
+        # Without its local half (a wiped Mac) the wake is due now, with this process's environment.
+        job.update({"env": wake_env(), "next_check": 0} | (read_file(local_path(job["id"])) or {}))
+        if job.pop("sending", False) and job["phase"] == "ready":
+            job["phase"] = "sending"
+    return job
+
+
+def local_path(wake):
+    return STATE / "local" / f"{wake}.json"
+
+
+def soma_wake(path):
+    """The wake ID when `path` names a managed record that Soma keeps."""
+    return path.stem if soma() and re.fullmatch(r"[0-9a-f]{8}\.json", path.name) else None
+
+
+def soma_jobs(where):
+    rows = soma_sql(f"SELECT * FROM wakes WHERE deleted_at IS NULL AND {where} ORDER BY id")
+    SAVED.update((row["id"], {key: row[key] for key in ROW_KEYS}) for row in rows)
+    return [from_row(row) for row in rows]
+
+
+def soma_read(wake):
+    return next(iter(soma_jobs(f"id = {quoted(wake)}")), None)
+
+
+def soma_write(wake, job):
     job.setdefault("host", this_host())
-    with MIRROR_LOCK:
-        held = MIRROR.get(wake) if MIRROR is not None else None
-        if (held is not None and not resend
-                and {key for key in held.keys() | job.keys() if held.get(key) != job.get(key)} <= BOOKKEEPING):
-            MIRROR[wake] = copy_of(job)  # routine check times: the next sync saves them
-            UNSAVED.add(wake)
-            return
-    try:
-        if UNSENT and not resend:  # known to be down: do not make every wake wait out a timeout
-            raise Unreachable("the Vagus service is unreachable")
-        status, result = cloud_call("PUT", f"/v1/wakes/{wake}", {"v": VERSIONS.get(wake, 0), "job": job})
-    except Unreachable:
-        if MIRROR is None:
-            raise
-        with MIRROR_LOCK:  # the worker carries on and saves the change when the service answers again
-            MIRROR[wake] = copy_of(job)
-            UNSENT.add(wake)
-        return
-    with MIRROR_LOCK:
-        UNSENT.discard(wake)
-        if status != 200:
-            VERSIONS.pop(wake, None)
-            if MIRROR is not None:
-                MIRROR.pop(wake, None)
-            raise Conflict(f"wake {wake} was changed elsewhere; run the command again")
-        VERSIONS[wake] = result["v"]
-        if MIRROR is None:
-            STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-            (STATE / "nudge").touch()  # this Mac's worker picks the change up at once
-            return
-        UNSAVED.discard(wake)
-        TOUCHED[wake] = time.time()
-        if job["host"] == this_host() and job.get("phase") in ON_A_WORKER:
-            MIRROR[wake] = copy_of(job)
-        else:
-            MIRROR.pop(wake, None)
+    for field, (_, kind, _) in COLUMNS.items():  # as a later read returns them, so records compare equal
+        value = job.get(field)
+        job[field] = round(value, 3) if value is not None and is_time(field) else bool(value) if kind == "bool" else value
+    hosted = job["host"] == this_host() and job["phase"] in ON_A_WORKER
+    if hosted:  # first: a wake never reaches the table without its environment
+        local_path(wake).parent.mkdir(mode=0o700, exist_ok=True)
+        write_file(local_path(wake), {key: job[key] for key in LOCAL if key in job}
+                   | ({"sending": True} if job["phase"] == "sending" else {}))
+    if wake not in SAVED:
+        soma_read(wake)
+    row, before = to_row(job), SAVED.get(wake)
+    changed = {key: value for key, value in row.items() if before is None or before[key] != value}
+    if before is None:
+        soma_sql(f"INSERT INTO wakes (id, {', '.join(row)}) VALUES ({', '.join(map(quoted, [wake, *row.values()]))})")
+    elif changed:
+        soma_sql(f"UPDATE wakes SET {', '.join(f'{key} = {quoted(value)}' for key, value in changed.items())} "
+                 f"WHERE id = {quoted(wake)} AND deleted_at IS NULL")
+    SAVED[wake] = row
+    if not hosted:
+        local_path(wake).unlink(missing_ok=True)
+    if changed:
+        (STATE / "nudge").touch()  # this Mac's worker picks the change up at once
 
 
-def cloud_jobs(owner=None, slim=False):
-    with MIRROR_LOCK:
-        held = None if MIRROR is None else [copy_of(job) for _, job in sorted(MIRROR.items())]
-    if held is None:
-        query = ({"slim": "1"} if slim else {}) | ({"agent": owner[0], "session": owner[1]} if owner else {})
-        found = cloud_call("GET", "/v1/wakes?" + urlencode(query))[1]["wakes"]
-        if not slim:
-            VERSIONS.update((entry["job"]["id"], entry["v"]) for entry in found)
-        held = [entry["job"] for entry in found]
-    for job in held:
-        if not owner or (job.get("agent"), job.get("agent_session")) == tuple(owner):
-            yield STATE / f"{job['id']}.json", job
-
-
-def cloud_sync(busy=()):
-    """Bring the worker's mirror level with the service and save due check times."""
-    now = time.time()
-    with MIRROR_LOCK:
-        unsent = sorted(UNSENT)
-    for wake in unsent:
-        with MIRROR_LOCK:
-            job = copy_of(MIRROR[wake]) if wake in MIRROR else None
-        if job:
-            try:
-                cloud_write(wake, job, resend=True)
-            except Conflict:
-                pass  # someone else moved it on; the sync below brings their version
-        if wake in UNSENT:
-            raise Unreachable("the Vagus service is unreachable; changes are waiting on this Mac")
-    with MIRROR_LOCK:
-        known = {wake: VERSIONS[wake] for wake in MIRROR if wake in VERSIONS}
-        touch = {wake: {key: MIRROR[wake][key] for key in BOOKKEEPING if isinstance(MIRROR[wake].get(key), (int, float))}
-                 for wake in UNSAVED if wake in known and now - TOUCHED.get(wake, 0) >= TOUCH_SECONDS}
-    result = cloud_call("POST", "/v1/sync", {"host": this_host(), "known": known, "touch": touch})[1]
-    with MIRROR_LOCK:
-        for wake in touch:
-            TOUCHED[wake] = now
-            UNSAVED.discard(wake)
-        for found in result["changed"]:
-            wake = found["job"]["id"]
-            if wake not in busy:
-                MIRROR[wake], VERSIONS[wake] = found["job"], found["v"]
-                UNSAVED.discard(wake)
-        for wake in result["gone"]:
-            if wake not in busy:
-                MIRROR.pop(wake, None)
-                VERSIONS.pop(wake, None)
-                UNSAVED.discard(wake)
+def create_table():
+    kept = [(column, kind, note) for column, kind, note in COLUMNS.values() if kind]
+    columns = [("waiting_for", "text!", "What has to happen, in words."), *kept]
+    soma_run("table", "create", "wakes", *(f"{column}:{kind}" for column, kind, _ in columns), "--label", "Wakes",
+             *(part for column, _, note in columns for part in ("--description", f"{column}={note}")))
+    soma_run("column", "set", "wakes.phase", "--options", json.dumps([{"v": v, "d": d} for v, d in PHASES.items()]))
 
 
 def set_aside(path):
@@ -709,18 +720,29 @@ def set_aside(path):
 
 
 def migrate_local():
-    """Move the managed wakes saved on this Mac into the service. Disk watches stay."""
-    def move(path):
-        job = read_file(path)
-        if job and job.get("id") == path.stem and job.get("phase"):
-            try:
+    """Move the managed wakes saved in this Mac's files into Soma. Disk watches stay."""
+    moved = 0
+    with store_lock():
+        for path, job in list(file_jobs()):
+            if job.get("phase"):
                 write_record(path, job)
-            except Conflict:
-                set_aside(path)  # an earlier run already uploaded it
-            return 1
-        return 0
-    with store_lock(), concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        return sum(pool.map(move, sorted(STATE.glob("*.json"))))
+                moved += 1
+    return moved
+
+
+def refresh(listed, marks, now, running):
+    """Bring the worker's list of open wakes level with the table when it may have changed."""
+    if not changed_since(marks, "nudge") and now - marks.get("listed", 0) < LIST_SECONDS:
+        return
+    marks["listed"] = now
+    found = {STATE / f"{job['id']}.json": job for job in
+             soma_jobs(f"host = {quoted(this_host())} AND phase IN ('waiting', 'ready')")}
+    gone = [job for path, job in listed.items() if path not in found and path not in running]
+    listed.clear()
+    listed.update(found)
+    for job in gone:
+        if job["phase"] == "waiting":
+            waiting_changed(job)  # stopped or deleted in the table: its tab no longer waits
 
 
 def changed_since(marks, name):
@@ -733,21 +755,10 @@ def changed_since(marks, name):
     return changed
 
 
-def cloud_round(now, last_sync, marks, busy):
-    """The service's share of one worker pass. Returns when the mirror was last brought level."""
-    try:
-        if changed_since(marks, "nudge") or now - last_sync >= SYNC_SECONDS:
-            last_sync = now
-            cloud_sync(busy)
-    except (Unreachable, Conflict) as error:
-        print(f"vagus: {error}", file=sys.stderr, flush=True)
-    return last_sync
-
-
 def claim(identity):
     """A conversation resumed on this Mac brings its open wakes along."""
     with store_lock():
-        for path, job in saved_jobs(owner=identity):
+        for path, job in list(saved_jobs(owner=identity)):
             if job.get("phase") in ("waiting", "ready") and job.get("host") not in (None, this_host()):
                 write_record(path, job | {"host": this_host(), "env": wake_env(), "next_check": time.time()})
 
@@ -860,7 +871,9 @@ def recover_interrupted():
     waiting = {}
     now = time.time()
     with store_lock():
-        for path, job in saved_jobs():
+        for path, job in list(saved_jobs()):
+            if job.get("host") not in (None, this_host()):
+                continue
             if job.get("phase") == "waiting":
                 waiting[(job.get("agent"), job.get("agent_session"))] = job
             if job.get("phase") == "sending":
@@ -883,19 +896,16 @@ def worker_healthy():
 
 
 def worker(once=False):
-    global MIRROR
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("vagus worker already running for this state directory") from None
-        if cloud():
-            MIRROR = {}
+        if soma():
             migrate_local()
-            cloud_sync()
         recover_interrupted()
-        last_sync, marks = time.time(), {}
+        listed, marks = {}, {}
         last_heartbeat = 0
         last_pruned = 0
         running, seen = {}, {}
@@ -912,33 +922,36 @@ def worker(once=False):
                     prune_history(now)
                     try:
                         clear_finished(now)
-                    except (Unreachable, Conflict) as error:
+                    except Unreachable as error:
                         print(f"vagus: {error}", file=sys.stderr, flush=True)
                     last_pruned = now
-                if cloud():
-                    last_sync = cloud_round(now, last_sync, marks, {path.stem for path in running})
                 for path, future in list(running.items()):
                     if future.done():
                         del running[path]
                         try:
                             future.result()
-                        except Conflict as error:
-                            print(f"vagus: {error}", file=sys.stderr, flush=True)
-                            last_sync = 0  # fetch the other writer's version now
                         except Exception as error:
                             print(f"Wake {path.stem} failed a worker step ({type(error).__name__})",
                                   file=sys.stderr, flush=True)
                             try:
                                 mark_worker_error(path)
-                            except (Unreachable, Conflict):
-                                last_sync = 0
-                due = [(at, path) for at, path in due_jobs(now, seen) if path not in running]
+                            except Unreachable:
+                                pass
+                        marks["listed"] = 0
+                due = due_jobs(now, seen)
+                if soma():
+                    try:
+                        refresh(listed, marks, now, running)
+                    except Unreachable as error:
+                        print(f"vagus: {error}", file=sys.stderr, flush=True)
+                    due = sorted(due + [(job["next_check"], path) for path, job in listed.items()
+                                        if job["next_check"] is not None and job["next_check"] <= now])
+                due = [(at, path) for at, path in due if path not in running]
                 for _, path in due[:12 - len(running)]:
                     running[path] = executor.submit(advance, path, now)
                 if once:
                     for future in running.values():
                         future.result()
-                    MIRROR = None
                     return
                 time.sleep(1)
 
@@ -958,7 +971,7 @@ def mark_worker_error(path):
 
 def prune_history(now):
     with store_lock():
-        for path, job in saved_jobs():
+        for path, job in file_jobs():
             if not job.get("phase"):
                 continue
             finished = job.get("finished_at") or job.get("acknowledged_at") or job.get("queued_at")
@@ -972,13 +985,10 @@ def clear_finished(now):
     command = os.environ.get("VAGUS_DONE_CHECK")
     if not command:
         return
-    if cloud():
-        query = urlencode({"host": this_host(), "phases": "queued,uncertain"})
-        found = cloud_call("GET", f"/v1/wakes?{query}")[1]["wakes"]
-        VERSIONS.update((entry["job"]["id"], entry["v"]) for entry in found)
-        jobs = [(STATE / f"{entry['job']['id']}.json", entry["job"]) for entry in found]
-    else:
-        jobs = list(saved_jobs())
+    jobs = list(file_jobs())
+    if soma():
+        jobs = [(STATE / f"{job['id']}.json", job)
+                for job in soma_jobs(f"host = {quoted(this_host())} AND phase IN ('queued', 'uncertain')")]
     done = {}
     for path, job in jobs:
         since = job.get("queued_at") or job.get("uncertain_at")
@@ -1009,7 +1019,7 @@ def status_rows(identity=None, doctor=False, label_timeout=4):
     keys = ("id", "trigger", "agent", "agent_session", "phase", "armed", "checked_at", "last_ok_at",
             "next_check", "deadline", "error", "ready_at", "queued_at",
             "resume_result", "acknowledged_at", "uncertain_at", "finished_at", "mode", "host")
-    for path, job in saved_jobs(owner=identity, slim=True):
+    for path, job in saved_jobs(owner=identity):
         row = {key: job.get(key) for key in keys}
         row["target"] = target(job)
         if row["queued_at"] is not None and row["acknowledged_at"] is not None:
@@ -1035,7 +1045,7 @@ def verified_identity():
 
 
 def resume_context(identity):
-    if cloud():
+    if soma():
         claim(identity)
     lines = [f"- Wake {row['id']} has an uncertain delivery. Run `vagus status --mine`."
              for row in status_rows(identity, label_timeout=1) if row["phase"] == "uncertain"]
@@ -1082,7 +1092,7 @@ def transfer(wake_id, source):
             raise SystemExit("Could not verify a native destination for this conversation")
         candidate = {key: value for key, value in job.items()  # fields older records carry
                      if key not in ("mode", "rex_block", "pi_socket", "launch_cwd", "reopen_session")} | new_owner
-        if cloud():
+        if soma():
             candidate["host"] = this_host()
         candidate.update(resume=False, next_check=time.time())
         write_record(path, candidate)
@@ -1114,9 +1124,6 @@ def show_status(mine=False, as_json=False, doctor=False):
         print(json.dumps({"worker": "running" if heartbeat else "unavailable", "wakes": rows}))
         return
     print(f"Worker: {'running' if heartbeat else 'no recent local heartbeat'}")
-    if doctor and cloud():
-        for seen in cloud_call("GET", "/v1/hosts")[1]["hosts"]:
-            print(f"Mac {seen['name']}: its worker last asked the service {max(0, int(time.time() - seen['seen_at'] / 1000))} s ago")
     for row in rows:
         if row["phase"] == "watch-log":
             print(f"{row['id']}  watch-log  {row['log']}")
@@ -1151,9 +1158,14 @@ def command(argv):
         transfer(opts.id, (opts.from_agent, opts.from_session))
     elif name == "migrate":
         parser.parse_args(args)
-        if not cloud():
-            parser.error("set VAGUS_URL to the Vagus service first")
-        print(f"moved {migrate_local()} wake(s) from this Mac into {cloud()}")
+        if not soma():
+            parser.error("set VAGUS_SOMA_COMMAND first")
+        print(f"moved {migrate_local()} wake(s) from this Mac's files into Soma")
+    elif name == "create-table":
+        parser.parse_args(args)
+        if not soma():
+            parser.error("set VAGUS_SOMA_COMMAND first")
+        create_table()
     elif name == "resume-context":
         parser.parse_args(args)
         context = resume_context(verified_identity())
@@ -1164,7 +1176,8 @@ def command(argv):
 def main(argv):
     if argv[:1] == ["run"]:
         return run_job(argv[1])
-    if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer", "migrate", "resume-context"):
+    if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer", "migrate", "create-table",
+                             "resume-context"):
         return command(argv)
     if argv[:1] == ["cancel"]:
         parser = argparse.ArgumentParser(prog="vagus cancel")
@@ -1195,5 +1208,5 @@ def main(argv):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (Unreachable, Conflict) as error:
+    except Unreachable as error:
         raise SystemExit(f"vagus: {error}") from None
