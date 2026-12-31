@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from test_agent_wake import aw
+from test_vagus import aw
 
 
 class DiskWatchTests(unittest.TestCase):
@@ -17,7 +17,7 @@ class DiskWatchTests(unittest.TestCase):
             "every": 30,
             "rex_block": "block:00000000-0000-0000-0000-000000000001",
             "agent_session": "session",
-            "env": {"AGENT_WAKE_REX_OWNER_COMMAND": '["example-rex-owner"]'},
+            "env": {"VAGUS_REX_OWNER_COMMAND": '["example-rex-owner"]'},
         }
         self.clock = 0
 
@@ -29,7 +29,7 @@ class DiskWatchTests(unittest.TestCase):
         owner = Mock(side_effect=ownership or (["owned"] * len(amounts) + ["gone"]))
         with patch.object(aw, "disk_free_gib", free), patch.object(aw, "rex_disk_owner", owner), \
              patch.object(aw, "deliver", return_value="delivered") as deliver:
-            result = aw.run(self.job, self.sleep, lambda: self.clock)
+            result = aw.run_disk_watch(self.job, self.sleep, lambda: self.clock)
         return result, deliver
 
     def test_healthy_watch_has_no_deadline_and_stops_on_tab_close(self):

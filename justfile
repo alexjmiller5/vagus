@@ -1,7 +1,5 @@
 test:
     python3 -m unittest discover -s scripts
-    sh tests/rex-session-start.sh
-    sh tests/rex-title-stop.sh
     bun test pi
     cd cloud && bun install --frozen-lockfile && bun run test
 
@@ -23,7 +21,7 @@ deploy:
 
 # Apply the service's schema changes with operator access, before pushing code that needs them.
 migrate:
-    cd cloud && wrangler d1 migrations apply agent-wake --remote
+    cd cloud && wrangler d1 migrations apply vagus --remote
 
 build:
     nix build

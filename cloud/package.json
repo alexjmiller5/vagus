@@ -1,5 +1,5 @@
 {
-	"name": "agent-wake",
+	"name": "vagus",
 	"private": true,
 	"type": "module",
 	"scripts": { "test": "bun test test", "lint": "prettier --check src test", "format": "prettier --write src test" },

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mint one machine's Agent Wake token.
+"""Mint one machine's Vagus token.
 
     scripts/client-token.py NAME            mint, print the token once
     scripts/client-token.py NAME --revoke   revoke every token with that name
@@ -18,7 +18,7 @@ import time
 
 
 def run(sql):
-    subprocess.run(["wrangler", "d1", "execute", "agent-wake", "--remote", "--command", sql],
+    subprocess.run(["wrangler", "d1", "execute", "vagus", "--remote", "--command", sql],
                    check=True, stdout=subprocess.DEVNULL)
 
 

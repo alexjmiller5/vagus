@@ -13,7 +13,7 @@ import sys
 
 import httpx
 
-NAME = "agent-wake"
+NAME = "vagus"
 OP_CF_TOKEN = "op://4eeyrkqibibn7k4j6rz2fbzvxm/mxxpo6neiz3grdyrjj7rv7nume/credential"
 SUPPLIED = []
 

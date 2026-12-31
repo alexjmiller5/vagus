@@ -1,55 +1,53 @@
 { config, lib, pkgs, ... }:
 
 let
-  cfg = config.services.agent-wake;
-  settings = cfg.environment // { AGENT_WAKE_STATE_DIR = cfg.stateDir; };
+  cfg = config.services.vagus;
+  settings = cfg.environment // { VAGUS_STATE_DIR = cfg.stateDir; };
   executable = pkgs.symlinkJoin {
-    name = "agent-wake-configured";
+    name = "vagus-configured";
     paths = [ cfg.package ];
     nativeBuildInputs = [ pkgs.makeWrapper ];
     postBuild = ''
-      wrapProgram "$out/bin/agent-wake" ${lib.escapeShellArgs (lib.flatten
+      wrapProgram "$out/bin/vagus" ${lib.escapeShellArgs (lib.flatten
         (lib.mapAttrsToList (key: value: [ "--set-default" key value ]) settings))}
     '';
-    meta.mainProgram = "agent-wake";
+    meta.mainProgram = "vagus";
   };
 in {
-  options.services.agent-wake = {
-    enable = lib.mkEnableOption "the Agent Wake CLI and login worker";
+  options.services.vagus = {
+    enable = lib.mkEnableOption "the Vagus CLI and login worker";
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.callPackage ./package.nix { };
-      description = "Agent Wake package to install.";
+      description = "Vagus package to install.";
     };
     stateDir = lib.mkOption {
       type = lib.types.str;
-      default = "${config.xdg.stateHome}/agent-wake";
-      description = "Directory for durable wake records and Rex tab move state.";
+      default = "${config.xdg.stateHome}/vagus";
+      description = "Directory for durable wake records.";
     };
     environment = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
       description = "Nonsecret defaults for the interactive CLI and login worker.";
     };
-    enableZshIntegration = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Title Rex tabs after the running shell command in interactive zsh.";
-    };
     launchdLabel = lib.mkOption {
       type = lib.types.str;
-      default = "org.agent-wake.worker";
+      default = "org.vagus.worker";
       description = "Label for the macOS login worker.";
+    };
+    piExtension = lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      default = "${cfg.package}/share/vagus/pi/vagus.ts";
+      description = "Path of the Pi extension, for the module that links Pi's extensions.";
     };
   };
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     { home.packages = [ executable ]; }
-    (lib.mkIf cfg.enableZshIntegration {
-      programs.zsh.initContent = "source ${cfg.package}/share/agent-wake/rex-title.zsh";
-    })
     (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
-      launchd.agents.agent-wake = {
+      launchd.agents.vagus = {
         enable = true;
         config = {
           Label = cfg.launchdLabel;
@@ -57,7 +55,7 @@ in {
           RunAtLoad = true;
           KeepAlive = true;
           ThrottleInterval = 10;
-          StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/agent-wake.log";
+          StandardErrorPath = "${config.home.homeDirectory}/Library/Logs/vagus.log";
         };
       };
     })

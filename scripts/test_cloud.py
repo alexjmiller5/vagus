@@ -1,4 +1,4 @@
-"""Tests for the cloud store: with AGENT_WAKE_URL set, wakes live in the service."""
+"""Tests for the cloud store: with VAGUS_URL set, wakes live in the service."""
 
 import http.server
 import json
@@ -11,7 +11,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 import test_durable_wake as durable
-from test_agent_wake import aw
+from test_vagus import aw
 
 
 class Service(http.server.BaseHTTPRequestHandler):
@@ -81,8 +81,8 @@ class CloudBase(durable.DurableWakeTests):
         threading.Thread(target=self.service.serve_forever, daemon=True).start()
         self.addCleanup(self.service.server_close)
         self.addCleanup(self.service.shutdown)
-        self.env.update(AGENT_WAKE_URL=f"http://127.0.0.1:{self.service.server_port}",
-                        AGENT_WAKE_TOKEN_COMMAND='["/bin/echo", "t"]', AGENT_WAKE_HOST="mini")
+        self.env.update(VAGUS_URL=f"http://127.0.0.1:{self.service.server_port}",
+                        VAGUS_TOKEN_COMMAND='["/bin/echo", "t"]', VAGUS_HOST="mini")
         os.environ.update(self.env)
         for state in (aw.VERSIONS, aw.UNSAVED, aw.UNSENT, aw.TOUCHED, aw.TOKEN):
             state.clear()
@@ -90,7 +90,7 @@ class CloudBase(durable.DurableWakeTests):
         self.addCleanup(setattr, aw, "MIRROR", None)
 
     def arm(self, *args):
-        aw.main(["verdict", "review-42", *args])
+        aw.main(["cmd", f"test -f {self.flag}", *args])
         return self.state / f"{max(self.service.wakes, key=lambda name: self.service.wakes[name][1]['armed'])}.json"
 
     def read(self, path):
@@ -106,20 +106,19 @@ class CloudBase(durable.DurableWakeTests):
 class CloudStoreTests(CloudBase):
     def test_an_armed_wake_lives_in_the_service_and_not_on_this_mac(self):
         path = self.arm()
-        self.arm()
         self.assertEqual(len(self.service.wakes), 1)
         self.assertEqual(list(self.state.glob("*.json")), [])
         job = self.read(path)
-        self.assertEqual((job["host"], job["phase"], job["agent_session"]), ("mini", "waiting", "thread-for-review"))
+        self.assertEqual((job["host"], job["phase"], job["agent_session"]), ("mini", "waiting", "thread-1"))
         self.assertEqual([row["id"] for row in aw.status_rows()], [path.stem])
         self.assertEqual(aw.status_rows(("codex", "another-thread")), [])
 
-    def test_the_worker_delivers_a_finished_review_and_the_agent_acknowledges_it(self):
-        self.review("done")
+    def test_the_worker_delivers_a_fired_wake_and_the_agent_acknowledges_it(self):
+        self.fire()
         path = self.arm()
         aw.worker(once=True)
         self.assertEqual(self.read(path)["phase"], "queued")
-        self.assertIn("deliver codex thread-for-review", self.queued()[0])
+        self.assertIn("deliver codex thread-1", self.queued()[0])
         self.assertIn("mini", self.service.hosts)
         aw.main(["ack", path.stem])
         self.assertEqual(self.read(path)["phase"], "acknowledged")
@@ -127,7 +126,6 @@ class CloudStoreTests(CloudBase):
         self.assertEqual(len(self.queued()), 1)
 
     def test_routine_checks_stay_on_the_worker_and_are_saved_by_the_next_sync(self):
-        self.review()
         path = self.arm()
         aw.MIRROR = {}
         aw.cloud_sync()
@@ -199,13 +197,13 @@ class CloudStoreTests(CloudBase):
         self.assertIn("env", self.read(path))
 
     def test_the_worker_delivers_while_the_service_is_down_and_saves_afterward(self):
-        self.review("done")
+        self.fire()
         path = self.arm()
         aw.MIRROR = {}
         aw.cloud_sync()
         self.service.down = True
         aw.advance(path, self.read(path)["armed"] + 1)
-        self.assertIn("deliver codex thread-for-review", self.queued()[0])
+        self.assertIn("deliver codex thread-1", self.queued()[0])
         self.assertEqual((self.read(path)["phase"], aw.read_record(path)["phase"]), ("waiting", "queued"))
         self.assertEqual(len(self.writes()), 2)  # the arm, then one failed save: later changes wait for a sync
         with self.assertRaises(aw.Unreachable):
@@ -219,7 +217,7 @@ class CloudStoreTests(CloudBase):
         self.assertEqual(len(self.queued()), 1)
 
     def test_a_delivered_wake_leaves_the_worker(self):
-        self.review("done")
+        self.fire()
         path = self.arm()
         aw.MIRROR = {}
         aw.cloud_sync()
@@ -229,21 +227,21 @@ class CloudStoreTests(CloudBase):
     def test_arming_fails_plainly_when_the_service_is_down_or_refuses_the_token(self):
         self.service.down = True
         with self.assertRaisesRegex(aw.Unreachable, "HTTP 503"):
-            aw.main(["verdict", "review-42"])
+            aw.main(["cmd", f"test -f {self.flag}"])
         self.service.down = False
         aw.TOKEN.clear()
-        with patch.dict(os.environ, {"AGENT_WAKE_TOKEN_COMMAND": '["/bin/echo", "wrong"]'}), \
+        with patch.dict(os.environ, {"VAGUS_TOKEN_COMMAND": '["/bin/echo", "wrong"]'}), \
                 self.assertRaisesRegex(aw.Unreachable, "HTTP 401"):
-            aw.main(["verdict", "review-42"])
+            aw.main(["cmd", f"test -f {self.flag}"])
         aw.TOKEN.clear()
-        with patch.dict(os.environ, {"AGENT_WAKE_TOKEN_COMMAND": '["/usr/bin/false"]'}), \
+        with patch.dict(os.environ, {"VAGUS_TOKEN_COMMAND": '["/usr/bin/false"]'}), \
                 self.assertRaisesRegex(aw.Unreachable, "token"):
-            aw.main(["verdict", "review-42"])
+            aw.main(["cmd", f"test -f {self.flag}"])
         self.assertEqual((self.service.wakes, list(self.state.glob("*.json"))), ({}, []))
 
     def test_wakes_saved_on_this_mac_move_into_the_service_once(self):
-        with patch.dict(os.environ, {"AGENT_WAKE_URL": ""}):
-            aw.main(["verdict", "review-42"])
+        with patch.dict(os.environ, {"VAGUS_URL": ""}):
+            aw.main(["cmd", f"test -f {self.flag}"])
             local = next(self.state.glob("*.json"))
             saved = json.loads(local.read_text())
             (self.state / "0000000b.json").write_text(json.dumps(saved | {"id": "0000000b", "phase": None}))
@@ -257,7 +255,7 @@ class CloudStoreTests(CloudBase):
         self.assertEqual(aw.migrate_local(), 0)
 
     def test_a_full_disk_does_not_stop_delivery(self):
-        self.review("done")
+        self.fire()
         path = self.arm()
         real = aw.write_record
 
@@ -271,17 +269,17 @@ class CloudStoreTests(CloudBase):
         self.assertEqual(self.read(path)["phase"], "queued")
 
     def test_the_worker_moves_this_macs_wakes_when_it_first_starts_with_the_service(self):
-        self.review("done")
-        with patch.dict(os.environ, {"AGENT_WAKE_URL": ""}):
-            aw.main(["verdict", "review-42"])
+        self.fire()
+        with patch.dict(os.environ, {"VAGUS_URL": ""}):
+            aw.main(["cmd", f"test -f {self.flag}"])
             local = next(self.state.glob("*.json"))
         aw.worker(once=True)
         self.assertEqual((self.read(local)["phase"], self.read(local)["host"], local.exists()), ("queued", "mini", False))
 
     def test_a_wake_still_on_this_mac_moves_when_it_is_next_written(self):
-        with patch.dict(os.environ, {"AGENT_WAKE_URL": ""}):
-            self.review("done")
-            aw.main(["verdict", "review-42"])
+        with patch.dict(os.environ, {"VAGUS_URL": ""}):
+            self.fire()
+            aw.main(["cmd", f"test -f {self.flag}"])
             local = next(self.state.glob("*.json"))
             aw.advance(local, json.loads(local.read_text())["armed"] + 1)
         aw.main(["ack", local.stem])
@@ -292,17 +290,16 @@ class CloudStoreTests(CloudBase):
         path = self.arm()
         with patch.dict(os.environ, {"CODEX_THREAD_ID": "another-thread"}):
             other = self.arm()
-        with patch.dict(os.environ, {"AGENT_WAKE_HOST": "laptop", "AGENT_ACCOUNT": "on-laptop"}):
-            aw.resume_context(("codex", "thread-for-review"))
+        with patch.dict(os.environ, {"VAGUS_HOST": "laptop", "AGENT_ACCOUNT": "on-laptop"}):
+            aw.resume_context(("codex", "thread-1"))
         moved = self.read(path)
         self.assertEqual((moved["host"], moved["env"]["AGENT_ACCOUNT"]), ("laptop", "on-laptop"))
-        self.assertEqual(moved["env"]["VERDICT_URL"], "https://verdict.example.test")
         self.assertEqual(self.read(other)["host"], "mini")
         self.service.calls.clear()
-        with patch.dict(os.environ, {"AGENT_WAKE_HOST": "laptop"}):
-            aw.resume_context(("codex", "thread-for-review"))
+        with patch.dict(os.environ, {"VAGUS_HOST": "laptop"}):
+            aw.resume_context(("codex", "thread-1"))
         self.assertEqual(self.writes(), [])  # already there
-        aw.resume_context(("codex", "thread-for-review"))
+        aw.resume_context(("codex", "thread-1"))
         self.assertEqual((self.writes(), self.read(path)["host"]), (["PUT /v1/wakes/" + path.stem], "mini"))
 
     def test_doctor_shows_when_each_mac_last_asked(self):
@@ -319,17 +316,6 @@ class CloudStoreTests(CloudBase):
 
 class DurableWakesInTheCloud(CloudBase):
     """Every durable-wake test again, with the service as the store."""
-
-    # About records that stay on the Mac, or asserting on the files themselves.
-    LOCAL_ONLY = ("legacy", "rebind", "rebound", "migration", "unregistered", "transient",
-                  "test_arm_is_idempotent_and_does_not_expire_open_reviews",
-                  "test_open_review_after_update_gets_a_new_wake",
-                  "test_open_reviews_are_followed_through_one_shared_listing")
-
-    def setUp(self):
-        if any(word in self._testMethodName for word in self.LOCAL_ONLY):
-            self.skipTest("about records that stay on the Mac")
-        super().setUp()
 
 
 def load_tests(loader, tests, pattern):

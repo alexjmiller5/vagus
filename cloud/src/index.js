@@ -1,10 +1,10 @@
-// Agent Wake's store: every managed wake lives here, and each Mac's worker asks
+// Vagus's store: every managed wake lives here, and each Mac's worker asks
 // for the ones it hosts. Writes carry the version they replace, so two writers
 // never silently overwrite each other.
 
 const DAY = 86_400_000;
 const ACTIVE = ['waiting', 'ready', 'sending'];
-const FINISHED = ['acknowledged', 'cancelled', 'closed', 'missing', 'superseded', 'queued'];
+const FINISHED = ['acknowledged', 'cancelled', 'queued'];
 const TOUCHABLE = ['checked_at', 'next_check', 'last_ok_at'];
 const KEEP_DAYS = 30;
 const MAX_BODY = 100_000;

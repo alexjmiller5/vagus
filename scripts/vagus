@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
-"""agent-wake: message the calling agent when something it waits on happens.
+"""vagus: message the calling agent when something it waits on happens.
 
-    agent-wake <trigger> [args] [--say TEXT] [--every SECONDS] [--for HOURS] [--keep-open]
-    agent-wake status [--mine] [--json]
-    agent-wake doctor [--recover ID [--apply]]
-    agent-wake ack ID | cancel ID | transfer ID --from-agent AGENT --from-session ID
-    agent-wake watch-disk [GiB] [--block REX_BLOCK] [--every SECONDS]
-    agent-wake migrate
+    vagus <trigger> [args] [--say TEXT] [--every SECONDS] [--for HOURS] [--keep-open]
+    vagus status [--mine] [--json]
+    vagus doctor
+    vagus ack ID | cancel ID | transfer ID --from-agent AGENT --from-session ID
+    vagus watch-disk [GiB] [--block REX_BLOCK] [--every SECONDS]
+    vagus migrate
+    vagus resume-context
 
-Triggers: laptop [host] | unlock | mini-screen | disk [GB] | verdict <id> |
+Triggers: laptop [host] | unlock | mini-screen | disk [GB] |
 gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
 
 The managed login worker checks saved wakes. A ready wake is sent with
 `axon deliver`, and `axon waiting` tells Axon what each conversation still waits
 on: Axon types into the exact native conversation, parks its Rex tab while it
 waits, closes a Claude tab left waiting and reopens the conversation when the
-wake fires. `--keep-open` holds the tab. AGENT_WAKE_AXON_COMMAND (a JSON
-argument list, default ["axon"]) names the Axon command. Verdict waits stay open
-unless an explicit deadline is supplied. Legacy transient jobs and the session-bound disk watch retain their own lifecycle.
+wake fires. `--keep-open` holds the tab. VAGUS_AXON_COMMAND (a JSON
+argument list, default ["axon"]) names the Axon command. The session-bound disk
+watch runs as its own launchd job until its Rex block closes.
 
-With AGENT_WAKE_URL set, managed wakes are kept by that Agent Wake service in
+With VAGUS_URL set, managed wakes are kept by that Vagus service in
 place of files on this Mac: every Mac sees one list, and each Mac's worker checks
 and delivers the wakes of the conversations it hosts.
 """
@@ -44,17 +45,14 @@ import threading
 import time
 from pathlib import Path
 import urllib.error
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 import urllib.request
 
-STATE = Path(os.environ.get("AGENT_WAKE_STATE_DIR") or
-             Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-wake")
+STATE = Path(os.environ.get("VAGUS_STATE_DIR") or
+             Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "vagus")
 ENV_KEYS = ("PATH", "HOME", "LANG", "CODEX_HOME")
-ENV_PREFIXES = ("AGENT_", "XDG_")
-VERDICT_URL = "VERDICT_URL"
-VERDICT_COMMAND = "VERDICT_PROXY_HEADERS_COMMAND"
-
-AXON = "AGENT_WAKE_AXON_COMMAND"  # JSON argument list; Axon delivers text and manages Rex tabs
+ENV_PREFIXES = ("AGENT_", "VAGUS_", "XDG_")
+AXON = "VAGUS_AXON_COMMAND"  # JSON argument list; Axon delivers text and manages Rex tabs
 
 # name: (min args, max args, poll seconds, default hours, what it waits for)
 TRIGGERS = {
@@ -62,14 +60,13 @@ TRIGGERS = {
     "unlock": (0, 0, 120, 72, lambda a: "the configured unlock check succeeds"),
     "mini-screen": (0, 0, 120, 72, lambda a: "this Mac's screen is unlocked"),
     "disk": (0, 1, 300, 72, lambda a: f"at least {a[0] if a else 15} GB is free on disk"),
-    "verdict": (1, 1, 5, 168, lambda a: f"Verdict review {a[0]} is done"),
     "gh-run": (2, 2, 120, 24, lambda a: f"GitHub run {a[1]} in {a[0]} finished"),
     "cmd": (1, 1, 120, 72, lambda a: f"`{a[0]}` succeeds"),
 }
 
 
 def trigger_aliases():
-    return json.loads(os.environ.get("AGENT_WAKE_TRIGGER_ALIASES", "{}"))
+    return json.loads(os.environ.get("VAGUS_TRIGGER_ALIASES", "{}"))
 
 
 def canonical_trigger(name):
@@ -107,13 +104,13 @@ def check(job):
     """(True, detail) fired, (False, None) not yet, ("gone", detail) can never fire."""
     t, a = canonical_trigger(job["trigger"]), job["args"]
     if t == "laptop":
-        host = a[0] if a else job["env"].get("AGENT_WAKE_LAPTOP_HOST") or os.environ.get("AGENT_WAKE_LAPTOP_HOST")
+        host = a[0] if a else job["env"].get("VAGUS_LAPTOP_HOST") or os.environ.get("VAGUS_LAPTOP_HOST")
         if not host:
             return ("gone", "no SSH host configured")
         r = sh(job, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "true"], 30)
         return (bool(r and r.returncode == 0), None)
     if t == "unlock":
-        command = job["env"].get("AGENT_WAKE_UNLOCK_CHECK") or os.environ.get("AGENT_WAKE_UNLOCK_CHECK")
+        command = job["env"].get("VAGUS_UNLOCK_CHECK") or os.environ.get("VAGUS_UNLOCK_CHECK")
         if not command:
             return ("gone", "no unlock check configured")
         r = sh(job, ["/bin/sh", "-c", command])
@@ -128,16 +125,6 @@ def check(job):
     if t == "disk":
         root = "/System/Volumes/Data" if os.path.isdir("/System/Volumes/Data") else "/"
         return (shutil.disk_usage(root).free / 1e9 >= float(a[0] if a else 15), None)
-    if t == "verdict":
-        env = {k: v for k, v in job["env"].items() if k not in (
-            VERDICT_URL, VERDICT_COMMAND, "VERDICT_PROXY_HEADERS",
-        )} | verdict_route(job["env"])
-        r = sh(job, ["verdict", "wait", a[0], "--timeout", "3600"], 3700, env=env)
-        if r and r.returncode == 4:
-            return ("gone", "the review no longer exists")
-        if r and r.returncode == 5:
-            return (False, "unreachable")
-        return (bool(r and r.returncode == 0), None)
     if t == "gh-run":
         r = sh(job, ["gh", "run", "view", a[1], "-R", a[0], "--json", "status,conclusion"])
         try:
@@ -154,12 +141,8 @@ def check(job):
 def message(job, detail=None):
     if job["say"]:
         return job["say"] + (f" ({detail})" if detail else "")
-    t, a = job["trigger"], job["args"]
-    if t == "verdict":
-        return (f"agent-wake: Verdict review {a[0]} is done. Read it with `verdict show {a[0]}`, "
-                f"apply the answers, then `verdict close {a[0]}`.")
     extra = f" ({detail})" if detail else ""
-    return f"agent-wake: {describe(job)}{extra}. Continue the work that was waiting on it."
+    return f"vagus: {describe(job)}{extra}. Continue the work that was waiting on it."
 
 
 REX_BLOCK_ID = r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -185,7 +168,7 @@ def axon_deliver(job, text):
 
 
 def deliver(job, text, sleep, attempts=30):
-    """Legacy transient jobs and the disk watch: wait out a busy conversation."""
+    """The disk watch: wait out a busy conversation."""
     for attempt in range(attempts):
         code, _ = axon_deliver(job, text)
         if code != 75:
@@ -195,14 +178,11 @@ def deliver(job, text, sleep, attempts=30):
     return "undeliverable"
 
 
-UNREACHABLE_LIMIT = 1800  # seconds a Verdict server may stay unreachable (a test server never returns)
-
-
 def rex_disk_owner(job):
     block = job["rex_block"]
     original = job.get("rex_process")
     env = job["env"] | {"CODEX_THREAD_ID": job["agent_session"]}
-    helper = env.get("AGENT_WAKE_REX_OWNER_COMMAND") or os.environ.get("AGENT_WAKE_REX_OWNER_COMMAND")
+    helper = env.get("VAGUS_REX_OWNER_COMMAND") or os.environ.get("VAGUS_REX_OWNER_COMMAND")
     if not helper:
         return native_rex_disk_owner(job)
     result = sh(job, [*json.loads(helper), "close", "--dry-run", "--agent", "codex", "--block", block],
@@ -303,29 +283,6 @@ def run_disk_watch(job, sleep, clock):
         sleep(job["every"])
 
 
-def run(job, sleep=time.sleep, clock=time.time):
-    if job["trigger"] == "watch-disk":
-        return run_disk_watch(job, sleep, time.monotonic if clock is time.time else clock)
-    unreachable_since = None
-    while clock() < job["deadline"]:
-        fired, detail = check(job)
-        if detail == "unreachable":
-            unreachable_since = unreachable_since or clock()
-            if clock() - unreachable_since > UNREACHABLE_LIMIT:
-                return "unreachable"  # silent: nobody is waiting on a server that is gone
-        else:
-            unreachable_since = None
-        if fired == "gone":
-            deliver(job, f"agent-wake: stopped waiting: {describe(job)} can no longer happen ({detail}).", sleep)
-            return "gone"
-        if fired:
-            return deliver(job, message(job, detail), sleep)
-        sleep(job["every"])
-    hours = (job["deadline"] - job["armed"]) / 3600
-    result = deliver(job, f"agent-wake: gave up waiting for {describe(job)} after {hours:g} h.", sleep)
-    return "timed-out" if result == "delivered" else result
-
-
 def agent_identity(env):
     shell = env.get("AGENT_SHELL", "")
     if shell == "claude" and env.get("AGENT_OP_SESSION", "").startswith("claude-"):
@@ -338,7 +295,7 @@ def agent_identity(env):
 
 
 def label(job_id):
-    return f"agent-wake.{job_id}"
+    return f"vagus.{job_id}"
 
 
 def target(job):
@@ -347,18 +304,8 @@ def target(job):
     return f"{job['agent'].title()} session {job['agent_session']}"
 
 
-def verdict_route(env):
-    origin = env.get(VERDICT_URL)
-    if not origin:
-        return {}
-    route = {VERDICT_URL: origin}
-    if urlsplit(origin).scheme == "https" and env.get(VERDICT_COMMAND):
-        route[VERDICT_COMMAND] = env[VERDICT_COMMAND]
-    return route
-
-
 def submit(job_file):
-    script = STATE / "agent-wake"
+    script = STATE / "vagus"
     log = str(job_file.with_suffix(".log"))
     # Jobs use a state copy. Replace it atomically for concurrently starting jobs.
     with tempfile.TemporaryDirectory(dir=STATE) as directory:
@@ -369,16 +316,21 @@ def submit(job_file):
                     sys.executable, str(script), "run", str(job_file)], check=True)
 
 
+def wake_env():
+    """What a wake keeps of the caller's environment for its checks and its delivery. Never the service token."""
+    env = {k: v for k, v in os.environ.items()
+           if (k in ENV_KEYS or k.startswith(ENV_PREFIXES)) and k != "VAGUS_TOKEN"}
+    env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
+    return env
+
+
 def destination(ns):
     identity = agent_identity(os.environ)
     if not identity or (identity[0] in ("claude", "pi") and not os.environ.get("REX_BLOCK")):
         raise SystemExit("no native wake destination for this session; no wake was armed")
     if identity[0] == "claude" and not re.fullmatch(REX_BLOCK_ID, os.environ["REX_BLOCK"]):
         raise SystemExit("this Rex block ID is not valid; no wake was armed")
-    env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
-    env |= verdict_route(os.environ)
-    env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
-    return {"agent": identity[0], "agent_session": identity[1], "env": env}
+    return {"agent": identity[0], "agent_session": identity[1], "env": wake_env()}
 
 
 def arm(ns):
@@ -389,39 +341,26 @@ def arm(ns):
                    say=ns.say, every=ns.every, hours=ns.hours, keep_open=ns.keep_open)
     job.update(owner, phase="waiting", next_check=job["armed"], resume=ns.resume)
     if ns.trigger == "laptop" and not job["args"]:
-        host = owner["env"].get("AGENT_WAKE_LAPTOP_HOST")
+        host = owner["env"].get("VAGUS_LAPTOP_HOST")
         if not host:
-            raise SystemExit("pass an SSH host or set AGENT_WAKE_LAPTOP_HOST")
+            raise SystemExit("pass an SSH host or set VAGUS_LAPTOP_HOST")
         job["args"] = [host]
-    if canonical_trigger(ns.trigger) == "unlock" and not owner["env"].get("AGENT_WAKE_UNLOCK_CHECK"):
-        raise SystemExit("set AGENT_WAKE_UNLOCK_CHECK to a command that succeeds when unlocked")
+    if canonical_trigger(ns.trigger) == "unlock" and not owner["env"].get("VAGUS_UNLOCK_CHECK"):
+        raise SystemExit("set VAGUS_UNLOCK_CHECK to a command that succeeds when unlocked")
     if ns.trigger == "cmd":
         job["cwd"] = os.getcwd()
-    if ns.trigger == "verdict":
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ns.args[0]):
-            raise SystemExit("an exact Verdict review ID is required")
-        if not owner["env"].get(VERDICT_URL):
-            raise SystemExit("set VERDICT_URL before arming this review")
-        job["deadline"] = job["deadline"] if ns.hours else None
-        job["every"] = ns.every or 15
-        job["task"] = os.environ.get("VERDICT_TASK_ID") or None
-        job["review_url"] = os.environ.get("VERDICT_REVIEW_URL")
-    duplicate, note = save_wake(job)
-    chosen = duplicate or job
-    if chosen.get("phase") == "waiting":
-        waiting_changed(chosen, arm=True)
+    with store_lock():
+        write_record(STATE / f"{job['id']}.json", job)
+    waiting_changed(job, arm=True)
     healthy = worker_healthy()
-    verb = "reused" if duplicate else "armed" if healthy else "saved"
-    tail = ""
-    if not healthy and chosen.get("phase"):
-        tail += "; worker has no recent heartbeat, run agent-wake doctor"
-    if chosen.get("agent") == "claude" and not chosen.get("keep_open"):
+    tail = "" if healthy else "; worker has no recent heartbeat, run vagus doctor"
+    if job["agent"] == "claude" and not job["keep_open"]:
         tail += "; a tab left waiting closes and reopens when this fires (--keep-open holds it)"
-    print(f"{verb} {chosen['id']}: {describe(chosen)} for {target(chosen)}{tail}{note}")
+    print(f"{'armed' if healthy else 'saved'} {job['id']}: {describe(job)} for {target(job)}{tail}")
 
 
 def arm_disk_watch(argv):
-    parser = argparse.ArgumentParser(prog="agent-wake watch-disk")
+    parser = argparse.ArgumentParser(prog="vagus watch-disk")
     parser.add_argument("gib", nargs="?", type=float, default=10)
     parser.add_argument("--every", type=float, default=30)
     parser.add_argument("--block", default=os.environ.get("REX_BLOCK"))
@@ -437,7 +376,7 @@ def arm_disk_watch(argv):
     except OSError as error:
         parser.error(f"Could not inspect the Mac mini Data volume: {error}")
     env = {k: v for k, v in os.environ.items()
-           if k in (*ENV_KEYS, "AGENT_WAKE_REX_OWNER_COMMAND") or k.startswith("XDG_")}
+           if k in (*ENV_KEYS, "VAGUS_REX_OWNER_COMMAND") or k.startswith("XDG_")}
     env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
     job = {"id": secrets.token_hex(4), "trigger": "watch-disk", "args": [str(opts.gib)],
            "every": opts.every, "rex_block": opts.block, "agent": "codex",
@@ -471,11 +410,10 @@ def arm_disk_watch(argv):
 
 def run_job(path):
     job = json.loads(Path(path).read_text())
-    result = run(job)
+    result = run_disk_watch(job, time.sleep, time.monotonic)
     print(f"{time.strftime('%F %T')} {job['id']} {result}", flush=True)
     Path(path).unlink(missing_ok=True)
-    if result in ("delivered", "timed-out", "gone", "pane-changed", "pane-gone", "unreachable"):
-        Path(path).with_suffix(".log").unlink(missing_ok=True)
+    Path(path).with_suffix(".log").unlink(missing_ok=True)
     subprocess.run(["/bin/launchctl", "remove", label(job["id"])])  # ends this process
 
 
@@ -486,72 +424,8 @@ def cancel(job_id):
     print(f"cancelled {job_id}")
 
 
-def rebind_verdict(job_id, review_id, old_origin, recover_unregistered=False):
-    if not re.fullmatch(r"[0-9a-f]{8}", job_id):
-        raise SystemExit("an exact wake ID is required")
-    route = verdict_route(os.environ)
-    origin = route.get(VERDICT_URL, "")
-    destination = urlsplit(origin)
-    if ((origin == old_origin and not recover_unregistered)
-            or destination.scheme not in ("http", "https")
-            or not destination.hostname or destination.username is not None
-            or destination.path not in ("", "/") or destination.query or destination.fragment
-            or (destination.scheme == "https" and VERDICT_COMMAND not in route)):
-        raise SystemExit("set the destination Verdict origin and its matching command for HTTPS")
-    path = STATE / f"{job_id}.json"
-    job = read_record(path)
-    if not job:
-        raise SystemExit(f"wake {job_id} has no receipt; reconcile delivery first")
-    original = path.read_bytes() if path.exists() else None  # a legacy receipt is always a local file
-    if (job["id"] != job_id or job["trigger"] != "verdict" or job["args"] != [review_id]
-            or job["env"].get(VERDICT_URL) != old_origin or not job.get("agent_session")
-            or (job.get("deadline") is not None and job["deadline"] - time.time() <= 300)):
-        raise SystemExit("wake identity, origin, or remaining deadline does not match")
-    if job.get("phase"):
-        with store_lock():
-            if recover_unregistered or job["phase"] != "waiting" or read_record(path) != job:
-                raise SystemExit("Only an unchanged waiting wake can be rebound")
-            job["env"] = {k: v for k, v in job["env"].items() if k not in (
-                VERDICT_URL, VERDICT_COMMAND, "VERDICT_PROXY_HEADERS",
-            )} | route
-            job.update(next_check=time.time(), last_ok_at=None, failures=0, error=None)
-            write_record(path, job)
-        print(f"rebound {job_id}: review {review_id} wakes {target(job)} at {origin}")
-        return
-
-    launchctl = "/bin/launchctl"
-    service = label(job_id)
-    current = subprocess.run([launchctl, "list", service], capture_output=True, text=True)
-    pid = re.search(r'^\s*"PID" = (\d+);$', current.stdout, re.MULTILINE)
-    if recover_unregistered:
-        if current.returncode != 113:
-            raise SystemExit(f"wake {job_id} is not conclusively unregistered in this launchd session")
-    elif current.returncode or not pid or f'"{path}";' not in current.stdout:
-        raise SystemExit(f"wake {job_id} is not running in this launchd session; reconcile delivery first")
-    with tempfile.TemporaryDirectory(dir=STATE) as directory:
-        pending = Path(directory) / path.name
-        job["env"] = {k: v for k, v in job["env"].items() if k not in (
-            VERDICT_URL, VERDICT_COMMAND, "VERDICT_PROXY_HEADERS",
-        )} | route
-        pending.write_text(json.dumps(job))
-        if not recover_unregistered:
-            subprocess.run([launchctl, "remove", service], check=True, capture_output=True)
-        status = subprocess.run([launchctl, "list", service], capture_output=True)
-        if status.returncode != 113 or (pid and subprocess.run(
-            ["/bin/ps", "-p", pid[1]], capture_output=True,
-        ).returncode != 1) or not path.exists() or path.read_bytes() != original:
-            raise SystemExit(f"wake {job_id} stop is uncertain; reconcile delivery before any retry")
-        pending.replace(path)
-    try:
-        submit(path)
-    except (OSError, subprocess.CalledProcessError):
-        raise SystemExit(f"wake {job_id} submit is uncertain; preserve its receipt and reconcile before retry") from None
-    print(f"rebound {job_id}: review {review_id} wakes {target(job)} at {origin}")
-
-
 # One supervisor owns deliveries. CLI updates serialize with the worker's
 # short state transactions, while transport calls run outside that lock.
-ACTIVE_PHASES = {"waiting", "ready", "sending", "queued", "uncertain"}
 HISTORY_SECONDS = 30 * 86400
 
 
@@ -647,7 +521,7 @@ def saved_jobs(owner=None, slim=False):
         yield from cloud_jobs(owner, slim)
 
 
-# With AGENT_WAKE_URL set the service keeps every managed wake and this Mac only
+# With VAGUS_URL set the service keeps every managed wake and this Mac only
 # checks and delivers the ones it hosts. A record still has a path, which names
 # it; no file is behind it. Writes carry the version they replace.
 ON_A_WORKER = ("waiting", "ready", "sending")
@@ -673,37 +547,37 @@ class Conflict(OSError):
 
 
 def cloud():
-    return (os.environ.get("AGENT_WAKE_URL") or "").rstrip("/")
+    return (os.environ.get("VAGUS_URL") or "").rstrip("/")
 
 
 def this_host():
-    return os.environ.get("AGENT_WAKE_HOST") or socket.gethostname().split(".")[0]
+    return os.environ.get("VAGUS_HOST") or socket.gethostname().split(".")[0]
 
 
 def cloud_call(method, path, body=None):
     if not TOKEN:
         try:
-            TOKEN.append(os.environ.get("AGENT_WAKE_TOKEN") or subprocess.run(
-                json.loads(os.environ["AGENT_WAKE_TOKEN_COMMAND"]), capture_output=True, text=True,
+            TOKEN.append(os.environ.get("VAGUS_TOKEN") or subprocess.run(
+                json.loads(os.environ["VAGUS_TOKEN_COMMAND"]), capture_output=True, text=True,
                 timeout=5, check=True).stdout.strip())
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            raise Unreachable("could not read this Mac's Agent Wake token: set AGENT_WAKE_TOKEN or "
-                              f"AGENT_WAKE_TOKEN_COMMAND, a JSON argument list ({type(error).__name__})") from None
+            raise Unreachable("could not read this Mac's Vagus token: set VAGUS_TOKEN or "
+                              f"VAGUS_TOKEN_COMMAND, a JSON argument list ({type(error).__name__})") from None
     request = urllib.request.Request(
         cloud() + path, method=method, data=None if body is None else json.dumps(body).encode(),
-        headers={"authorization": f"Bearer {TOKEN[0]}", "content-type": "application/json", "user-agent": "agent-wake"})
+        headers={"authorization": f"Bearer {TOKEN[0]}", "content-type": "application/json", "user-agent": "vagus"})
     try:
         try:
             with urllib.request.urlopen(request, timeout=PATIENCE[0]) as reply:
                 return reply.status, json.load(reply)
         except urllib.error.HTTPError as error:
             if error.code not in (404, 409):
-                raise Unreachable(f"the Agent Wake service answered HTTP {error.code}") from None
+                raise Unreachable(f"the Vagus service answered HTTP {error.code}") from None
             return error.code, json.load(error)
     except Unreachable:
         raise
     except (OSError, ValueError) as error:
-        raise Unreachable(f"the Agent Wake service is unreachable ({type(error).__name__})") from None
+        raise Unreachable(f"the Vagus service is unreachable ({type(error).__name__})") from None
 
 
 def cloud_wake(path):
@@ -739,7 +613,7 @@ def cloud_write(wake, job, resend=False):
             return
     try:
         if UNSENT and not resend:  # known to be down: do not make every wake wait out a timeout
-            raise Unreachable("the Agent Wake service is unreachable")
+            raise Unreachable("the Vagus service is unreachable")
         status, result = cloud_call("PUT", f"/v1/wakes/{wake}", {"v": VERSIONS.get(wake, 0), "job": job})
     except Unreachable:
         if MIRROR is None:
@@ -796,7 +670,7 @@ def cloud_sync(busy=()):
             except Conflict:
                 pass  # someone else moved it on; the sync below brings their version
         if wake in UNSENT:
-            raise Unreachable("the Agent Wake service is unreachable; changes are waiting on this Mac")
+            raise Unreachable("the Vagus service is unreachable; changes are waiting on this Mac")
     with MIRROR_LOCK:
         known = {wake: VERSIONS[wake] for wake in MIRROR if wake in VERSIONS}
         touch = {wake: {key: MIRROR[wake][key] for key in BOOKKEEPING if isinstance(MIRROR[wake].get(key), (int, float))}
@@ -824,7 +698,7 @@ def set_aside(path):
 
 
 def migrate_local():
-    """Move the managed wakes saved on this Mac into the service. Legacy jobs and disk watches stay."""
+    """Move the managed wakes saved on this Mac into the service. Disk watches stay."""
     def move(path):
         job = read_file(path)
         if job and job.get("id") == path.stem and job.get("phase"):
@@ -855,19 +729,16 @@ def cloud_round(now, last_sync, marks, busy):
             last_sync = now
             cloud_sync(busy)
     except (Unreachable, Conflict) as error:
-        print(f"agent-wake: {error}", file=sys.stderr, flush=True)
+        print(f"vagus: {error}", file=sys.stderr, flush=True)
     return last_sync
 
 
 def claim(identity):
     """A conversation resumed on this Mac brings its open wakes along."""
-    env = {k: v for k, v in os.environ.items() if k in ENV_KEYS or k.startswith(ENV_PREFIXES)}
-    env["PATH"] = env.get("PATH", "") + ":/usr/bin:/bin:/usr/sbin"
     with store_lock():
         for path, job in saved_jobs(owner=identity):
             if job.get("phase") in ("waiting", "ready") and job.get("host") not in (None, this_host()):
-                write_record(path, job | {"host": this_host(), "env": env | verdict_route(job["env"]),
-                                          "next_check": time.time()})
+                write_record(path, job | {"host": this_host(), "env": wake_env(), "next_check": time.time()})
 
 
 def rex_json(*args, env=None):
@@ -888,7 +759,7 @@ def waiting_changed(job, arm=False):
         env = os.environ | (job.get("env") or {})
         if not arm:
             env.pop("REX_BLOCK", None)
-        argv = [*json.loads(env.get(AXON) or '["axon"]'), "waiting", *identity]
+        argv = [*json.loads(env.get(AXON) or '["axon"]'), "waiting", *identity, "--source", "vagus"]
         for kind in sorted({canonical_trigger(row["trigger"]) for row in waiting}):
             argv += ["--kind", kind]
         if any(row.get("keep_open") for row in waiting):
@@ -899,129 +770,15 @@ def waiting_changed(job, arm=False):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         updated = False
     if not updated:
-        print("agent-wake: could not update the Rex waiting tab", file=sys.stderr)
-
-
-def same_review(row, job):
-    return (job["trigger"] == row["trigger"] == "verdict"
-            and row["args"] == job["args"]
-            and (row.get("agent"), row.get("agent_session")) ==
-            (job.get("agent"), job.get("agent_session"))
-            and row["env"].get(VERDICT_URL) == job["env"].get(VERDICT_URL))
-
-
-def same_wait(row, job):
-    return row.get("phase") in ACTIVE_PHASES and same_review(row, job)
-
-
-def save_wake(job):
-    # Updating a Done Verdict review reopens the same ID. A fresh server
-    # observation distinguishes it from another call for the same delivery.
-    reopenable = {"queued", "uncertain", "acknowledged"}
-    reopen = {}
-    owner = (job.get("agent"), job.get("agent_session"))
-    if job["trigger"] == "verdict":
-        candidates = [(path, row) for path, row in saved_jobs(owner=owner)
-                      if row.get("phase") in reopenable and same_review(row, job)]
-        if candidates:
-            state, _ = verdict_state(job)
-            if state and state["status"] == "open":
-                reopen = dict(candidates)
-    with store_lock():
-        superseded = []
-        for path, row in saved_jobs(owner=owner):
-            if not same_review(row, job):
-                continue
-            if not row.get("phase"):
-                registry = legacy_labels()
-                if registry is None or registry.get(label(row["id"])) in (None, "-"):
-                    return row, "; inspect the legacy registration with agent-wake doctor"
-                return row, "; legacy worker is running"
-            if path in reopen and reopen[path] == row:
-                superseded.append((path, row))
-                continue
-            if same_wait(row, job) or row["phase"] == "acknowledged":
-                return row, ""
-        write_record(STATE / f"{job['id']}.json", job)
-        for path, row in superseded:
-            row.update(phase="superseded", finished_at=time.time(), next_check=None)
-            write_record(path, row)
-    return None, ""
-
-
-LISTINGS = {}  # Verdict server -> (fetched, lowest review number wanted - 1, {id: review} or None)
-LISTINGS_LOCK = threading.Lock()
-LISTING_SECONDS = 3  # shorter than a wake's poll, so each pass sees a fresh listing
-
-
-def verdict_listing(job, env, number):
-    """Every open and done review numbered from `number` up, by id. One
-    `verdict list` serves all wakes on the same server during a worker pass,
-    in place of a long poll per review. None when the installed client cannot
-    list as JSON or the call failed."""
-    key = (env.get(VERDICT_URL), env.get(VERDICT_COMMAND))
-    with LISTINGS_LOCK:  # held through the call: the other wakes of this pass reuse its answer
-        fetched, after, reviews = LISTINGS.get(key, (None, number - 1, None))
-        if fetched is not None and time.monotonic() - fetched < LISTING_SECONDS and after < number:
-            return reviews
-        after = min(after, number - 1)
-        result = sh(job, ["verdict", "list", "--json", "--after", str(after)], timeout=20, env=env)
-        try:
-            reviews = {review["id"]: review for review in json.loads(result.stdout)} if result and not result.returncode else None
-        except (ValueError, TypeError, KeyError):
-            reviews = None
-        LISTINGS[key] = (time.monotonic(), after, reviews)
-        return reviews
-
-
-def verdict_state(job, *, follow=False, show_timeout=15):
-    saved_route = verdict_route(job["env"])
-    current_route = verdict_route(os.environ)
-    route = current_route if (current_route.get(VERDICT_COMMAND) and
-                              current_route.get(VERDICT_URL) == saved_route.get(VERDICT_URL)) else saved_route
-    env = job["env"] | route
-    env.pop("VERDICT_PROXY_HEADERS", None)
-    review = job["args"][0]
-    wait_time = 25
-    if job.get("deadline") is not None:
-        wait_time = min(wait_time, max(0, job["deadline"] - time.time()))
-    number = job.get("review_number")
-    listing = verdict_listing(job, env, number) if follow and number else None
-    if listing is not None and listing.get(review, {}).get("status") == "open":
-        return listing[review], None
-    if follow and number and listing is None and wait_time >= 1:
-        argv = ["verdict", "wait", review, "--timeout", str(int(wait_time))]
-        result = sh(job, argv, timeout=wait_time + 12, env=env)
-        if result and result.returncode == 3:
-            return {"status": "open"}, None
-        if result is None or result.returncode < 0:
-            # Verdict gc can stop a long poll just as the review finishes.
-            result = sh(job, ["verdict", "show", review], timeout=show_timeout, env=env)
-    else:
-        result = sh(job, ["verdict", "show", review], timeout=show_timeout, env=env)
-    if result is None:
-        return None, "Verdict client unavailable or timed out"
-    if result.returncode == 4:
-        return {"status": "missing"}, None
-    if result.returncode:
-        reason = {1: "Verdict rejected the request or credentials",
-                  5: "Verdict origin unreachable or credentials unavailable"}
-        return None, reason.get(result.returncode, f"Verdict client exit {result.returncode}")
-    try:
-        state = json.loads(result.stdout)
-        if state.get("status") in ("open", "done", "closed"):
-            return state, None
-    except (ValueError, AttributeError):
-        pass
-    return None, "Verdict returned an invalid review state"
+        print("vagus: could not update the Rex waiting tab", file=sys.stderr)
 
 
 def wake_text(job):
     if job.get("timed_out"):
-        text = f"agent-wake: gave up waiting for {describe(job)}."
+        text = f"vagus: gave up waiting for {describe(job)}."
     else:
         text = message(job, job.get("detail"))
-    return f"{text} After handling this wake, run `agent-wake ack {job['id']}`."
+    return f"{text} After handling this wake, run `vagus ack {job['id']}`."
 
 
 def send_saved(job):
@@ -1034,51 +791,21 @@ def send_saved(job):
     return "uncertain", reason or f"Axon deliver exited {code}", None
 
 
-def done_time(value):
-    if isinstance(value, (int, float)) and math.isfinite(value):
-        return value
-    if isinstance(value, str):
-        try:
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return stamp.timestamp() if stamp.tzinfo is not None else None
-        except (ValueError, OverflowError):
-            pass
-    return None
-
-
 def advance(path, now):
     job = read_record(path)
     if not job or job.get("phase") not in ("waiting", "ready") or job.get("next_check") is None:
         return
     if job["next_check"] > now:
         return
-    verdict = job["trigger"] == "verdict"
     if job["phase"] == "waiting":
         changes = {"checked_at": now, "next_check": now + job["every"]}
-        expired = job.get("deadline") is not None and now >= job["deadline"]
-        if verdict:
-            state, error = verdict_state(job, follow=not expired and bool(job.get("last_ok_at")))
-            if state:
-                changes.update(last_ok_at=now, failures=0, error=None)
-                if state.get("task"):
-                    changes["task"] = state["task"]
-                if state.get("number"):
-                    changes["review_number"] = state["number"]
-                if state["status"] in ("closed", "missing"):
-                    changes.update(phase=state["status"], next_check=None, finished_at=now)
-                if state["status"] == "done":
-                    changes.update(phase="ready", ready_at=now, done_at=done_time(state.get("done_at")))
-            elif error:
-                failures = job.get("failures", 0) + 1
-                delay = max(job["every"], min(900, 15 * 2 ** min(failures, 6)))
-                changes.update(error=error, failures=failures, next_check=now + delay)
-        elif not expired:
+        if job.get("deadline") is not None and now >= job["deadline"]:
+            changes.update(phase="ready", timed_out=True, ready_at=now)
+        else:
             fired, detail = check(job)
             changes.update(last_ok_at=now, error=None)
             if fired:
                 changes.update(phase="ready", detail=detail, ready_at=now)
-        if expired and "phase" not in changes:
-            changes.update(phase="ready", timed_out=True, ready_at=now)
         with store_lock():
             if read_record(path) != job:
                 return
@@ -1123,10 +850,6 @@ def recover_interrupted():
                 job.update(phase="uncertain", uncertain_at=now,
                            error="Worker stopped during delivery; verify the original conversation")
                 write_record(path, job)
-            elif (job.get("phase") == "waiting" and job["trigger"] == "verdict"
-                  and job.get("next_check", now) > now and not job.get("error")):
-                job.update(next_check=now, last_ok_at=None)
-                write_record(path, job)
     for job in waiting.values():
         waiting_changed(job)  # Axon may have missed a change while this worker was down
 
@@ -1149,7 +872,7 @@ def worker(once=False):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise SystemExit("agent-wake worker already running for this state directory") from None
+            raise SystemExit("vagus worker already running for this state directory") from None
         if cloud():
             MIRROR = {}
             migrate_local()
@@ -1179,7 +902,7 @@ def worker(once=False):
                         try:
                             future.result()
                         except Conflict as error:
-                            print(f"agent-wake: {error}", file=sys.stderr, flush=True)
+                            print(f"vagus: {error}", file=sys.stderr, flush=True)
                             last_sync = 0  # fetch the other writer's version now
                         except Exception as error:
                             print(f"Wake {path.stem} failed a worker step ({type(error).__name__})",
@@ -1222,7 +945,7 @@ def prune_history(now):
                 path.unlink()
 
 
-def legacy_labels(timeout=4):
+def launchd_labels(timeout=4):
     try:
         result = subprocess.run(["/bin/launchctl", "list"], capture_output=True,
                                 text=True, timeout=timeout, check=True)
@@ -1233,32 +956,26 @@ def legacy_labels(timeout=4):
 
 
 def status_rows(identity=None, doctor=False, label_timeout=4):
-    labels = legacy_labels(label_timeout)
+    labels = launchd_labels(label_timeout)
     rows = []
     keys = ("id", "trigger", "agent", "agent_session", "phase", "armed", "checked_at", "last_ok_at",
-            "next_check", "deadline", "error", "task", "ready_at", "done_at", "queued_at",
+            "next_check", "deadline", "error", "ready_at", "queued_at",
             "resume_result", "acknowledged_at", "uncertain_at", "finished_at", "mode", "host")
     for path, job in saved_jobs(owner=identity, slim=True):
         row = {key: job.get(key) for key in keys}
         row["target"] = target(job)
-        if row["queued_at"] is not None and row["done_at"] is not None:
-            row["done_to_queue_seconds"] = max(0, row["queued_at"] - row["done_at"])
         if row["queued_at"] is not None and row["acknowledged_at"] is not None:
             row["queue_to_ack_seconds"] = max(0, row["acknowledged_at"] - row["queued_at"])
-        if job["trigger"] == "verdict":
-            row["review"] = job["args"][0]
         if not job.get("phase"):
             pid = labels.get(label(path.stem)) if labels is not None else None
-            row["phase"] = ("legacy-running" if pid and pid != "-" else
-                            "legacy-inactive" if pid else "legacy-orphan" if labels is not None else
-                            "legacy-unknown")
-            if row["phase"] == "legacy-orphan" and row.get("review"):
-                row["recovery"] = f"agent-wake doctor --recover {path.stem} (preview only)"
+            row["phase"] = ("watch-running" if pid and pid != "-" else
+                            "watch-inactive" if pid else "watch-orphan" if labels is not None else
+                            "watch-unknown")
         rows.append(row)
     if doctor:
         for log in sorted(STATE.glob("*.log")):
             if re.fullmatch(r"[0-9a-f]{8}", log.stem) and not log.with_suffix(".json").exists():
-                rows.append({"id": log.stem, "phase": "legacy-log", "log": str(log)})
+                rows.append({"id": log.stem, "phase": "watch-log", "log": str(log)})
     return rows
 
 
@@ -1272,35 +989,9 @@ def verified_identity():
 def resume_context(identity):
     if cloud():
         claim(identity)
-    rows = status_rows(identity, label_timeout=1)
-    waiting = sorted((row for row in rows if row.get("review") and row["phase"] == "waiting"),
-                     key=lambda row: row.get("checked_at") or 0, reverse=True)[:8]
-
-    def finished(row):
-        job = read_record(record_path(row["id"]))
-        if not job or (job.get("agent"), job.get("agent_session")) != identity:
-            return False
-        state, _ = verdict_state(job, show_timeout=2)
-        return state is not None and state["status"] == "done"
-
-    if waiting:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(waiting)) as executor:
-            for row, is_done in zip(waiting, executor.map(finished, waiting)):
-                if is_done:
-                    row["phase"] = "Done on Verdict"
-    lines = []
-    for row in rows:
-        state = row["phase"]
-        if state not in ("ready", "sending", "queued", "uncertain", "legacy-orphan", "Done on Verdict"):
-            continue
-        if row.get("review"):
-            lines.append(f"- Wake {row['id']} ({state}), Verdict review {row['review']}. "
-                         f"Run `verdict show {row['review']}` and check this conversation for an earlier "
-                         f"delivery or handling before applying Done feedback. Acknowledge handled wakes "
-                         f"with `agent-wake ack {row['id']}` (managed wakes only).")
-        elif state == "uncertain":
-            lines.append(f"- Wake {row['id']} has an uncertain delivery. Run `agent-wake status --mine`.")
-    return "Agent Wake recovered these records for this conversation:\n" + "\n".join(lines) if lines else ""
+    lines = [f"- Wake {row['id']} has an uncertain delivery. Run `vagus status --mine`."
+             for row in status_rows(identity, label_timeout=1) if row["phase"] == "uncertain"]
+    return "Vagus recovered these records for this conversation:\n" + "\n".join(lines) if lines else ""
 
 
 def record_path(wake_id):
@@ -1319,18 +1010,11 @@ def owned_record(path, identity):
 def acknowledge(wake_id):
     path = record_path(wake_id)
     identity = verified_identity()
-    original = owned_record(path, identity)
-    handled_review = False
-    if original.get("phase") == "waiting" and original["trigger"] == "verdict":
-        state, _ = verdict_state(original)
-        handled_review = bool(state and state["status"] in ("done", "closed"))
     with store_lock():
         job = owned_record(path, identity)
-        phase = job.get("phase")
-        if phase in ("acknowledged", "superseded"):
+        if job.get("phase") == "acknowledged":
             return
-        early_ack = handled_review and phase == "waiting" and job["env"] == original["env"]
-        if phase not in ("ready", "queued", "uncertain", "closed") and not early_ack:
+        if job.get("phase") not in ("ready", "queued", "uncertain"):
             raise SystemExit("This wake is not ready to acknowledge")
         job.update(phase="acknowledged", acknowledged_at=time.time(), next_check=None)
         write_record(path, job)
@@ -1345,51 +1029,18 @@ def transfer(wake_id, source):
         job = owned_record(path, source)
         if source == new_identity or job.get("phase") not in ("waiting", "ready") or job.get("sending_at"):
             raise SystemExit("Transfer requires a different conversation and a wake without an attempted send")
-        namespace = argparse.Namespace(trigger=job["trigger"])
-        new_owner = destination(namespace)
+        new_owner = destination(None)
         if (new_owner["agent"], new_owner["agent_session"]) != new_identity:
             raise SystemExit("Could not verify a native destination for this conversation")
-        new_owner["env"] = new_owner["env"] | verdict_route(job["env"])
         candidate = {key: value for key, value in job.items()  # fields older records carry
                      if key not in ("mode", "rex_block", "pi_socket", "launch_cwd", "reopen_session")} | new_owner
         if cloud():
             candidate["host"] = this_host()
-        if any(same_wait(row, candidate) for _, row in saved_jobs(owner=new_identity)):
-            raise SystemExit("The destination already owns a wake for this review")
         candidate.update(resume=False, next_check=time.time())
         write_record(path, candidate)
     waiting_changed(job)
     waiting_changed(candidate, arm=True)
     print(f"transferred {wake_id}: {target(candidate)}")
-
-
-def recover_legacy(wake_id, apply=False):
-    path = record_path(wake_id)
-    job = read_record(path)
-    if not job or job.get("phase") or job.get("trigger") != "verdict":
-        raise SystemExit("Recovery requires an orphaned legacy Verdict wake")
-    labels = legacy_labels()
-    if labels is None or label(wake_id) in labels:
-        raise SystemExit("The legacy launchd job is active or its status is unknown")
-    state, error = verdict_state(job)
-    if not state or state["status"] != "open":
-        detail = state["status"] if state else error
-        raise SystemExit(f"Review state is {detail}; inspect the original conversation, then use verdict show")
-    if not apply:
-        print(f"Would recover {wake_id}: {describe(job)} for {target(job)}")
-        return
-    if (job.get("agent"), job.get("agent_session")) != verified_identity():
-        raise SystemExit("Resume the exact original conversation before applying this recovery")
-    with store_lock():
-        labels = legacy_labels()
-        if read_record(path) != job or labels is None or label(wake_id) in labels:
-            raise SystemExit("The wake or legacy registration changed during recovery")
-        candidate = job | {"phase": "waiting", "next_check": time.time(), "deadline": None,
-                           "task": state.get("task"), "every": 15, "resume": False}
-        if any(same_wait(row, candidate) for _, row in saved_jobs(owner=verified_identity())):
-            raise SystemExit("This conversation already has a managed wake for the review")
-        write_record(path, candidate)
-    print(f"recovered {wake_id}: {target(candidate)}")
 
 
 def cancel_saved(wake_id):
@@ -1419,37 +1070,28 @@ def show_status(mine=False, as_json=False, doctor=False):
         for seen in cloud_call("GET", "/v1/hosts")[1]["hosts"]:
             print(f"Mac {seen['name']}: its worker last asked the service {max(0, int(time.time() - seen['seen_at'] / 1000))} s ago")
     for row in rows:
-        if row["phase"] == "legacy-log":
-            print(f"{row['id']}  legacy-log  {row['log']}")
+        if row["phase"] == "watch-log":
+            print(f"{row['id']}  watch-log  {row['log']}")
             continue
-        event = f"verdict {row['review']}" if row.get("review") else row["trigger"]
+        event = row["trigger"]
         timing = " ".join(f"{key}={datetime.fromtimestamp(row[key]).astimezone().isoformat(timespec='seconds')}"
                           for key in ("checked_at", "next_check", "deadline") if row.get(key) is not None)
         timing += f" host={row['host']}" if row.get("host") else ""
         error = f"  {row['error']}" if row.get("error") else ""
-        recovery = f"  {row['recovery']}" if row.get("recovery") else ""
-        print(f"{row['id']}  {row['phase']}  {event}  {row['target']}  {timing}{error}{recovery}")
+        print(f"{row['id']}  {row['phase']}  {event}  {row['target']}  {timing}{error}")
 
 
 def command(argv):
     name, *args = argv
-    parser = argparse.ArgumentParser(prog=f"agent-wake {name}")
+    parser = argparse.ArgumentParser(prog=f"vagus {name}")
     if name == "worker":
         parser.add_argument("--once", action="store_true")
         worker(parser.parse_args(args).once)
     elif name in ("status", "list", "doctor"):
         parser.add_argument("--mine", action="store_true")
         parser.add_argument("--json", action="store_true")
-        if name == "doctor":
-            parser.add_argument("--recover", metavar="WAKE_ID")
-            parser.add_argument("--apply", action="store_true")
         opts = parser.parse_args(args)
-        if name == "doctor" and opts.recover:
-            recover_legacy(opts.recover, apply=opts.apply)
-        else:
-            if getattr(opts, "apply", False):
-                parser.error("--apply requires --recover WAKE_ID")
-            show_status(opts.mine, opts.json, doctor=name == "doctor")
+        show_status(opts.mine, opts.json, doctor=name == "doctor")
     elif name == "ack":
         parser.add_argument("id")
         acknowledge(parser.parse_args(args).id)
@@ -1462,37 +1104,22 @@ def command(argv):
     elif name == "migrate":
         parser.parse_args(args)
         if not cloud():
-            parser.error("set AGENT_WAKE_URL to the Agent Wake service first")
+            parser.error("set VAGUS_URL to the Vagus service first")
         print(f"moved {migrate_local()} wake(s) from this Mac into {cloud()}")
     elif name == "resume-context":
         parser.parse_args(args)
         context = resume_context(verified_identity())
         if context:
             print(context)
-    elif name == "publish-hook":
-        parser.parse_args(args)
-        review = os.environ.get("VERDICT_REVIEW_ID")
-        if not review:
-            parser.error("VERDICT_REVIEW_ID is required")
-        try:
-            main(["verdict", review])
-        except (SystemExit, OSError) as error:
-            raise SystemExit(f"Wake failed for review {review}: {error}. "
-                             f"From its conversation, run agent-wake verdict {review}.") from None
 
 
 def main(argv):
-    if argv[:1] == ["rex-hook"]:
-        # shortcut: forwarder for hooks registered under the old command, remove once the registrations call axon
-        axon = json.loads(os.environ.get(AXON) or '["axon"]')
-        os.execvp(axon[0], [*axon, *argv])
     if argv[:1] == ["run"]:
         return run_job(argv[1])
-    if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer", "migrate",
-                            "resume-context", "publish-hook"):
+    if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer", "migrate", "resume-context"):
         return command(argv)
     if argv[:1] == ["cancel"]:
-        parser = argparse.ArgumentParser(prog="agent-wake cancel")
+        parser = argparse.ArgumentParser(prog="vagus cancel")
         parser.add_argument("id")
         wake_id = parser.parse_args(argv[1:]).id
         if not cancel_saved(wake_id):
@@ -1500,16 +1127,7 @@ def main(argv):
         return
     if argv[:1] == ["watch-disk"]:
         return arm_disk_watch(argv[1:])
-    if argv[:1] == ["rebind-verdict"]:
-        p = argparse.ArgumentParser(prog="agent-wake rebind-verdict")
-        p.add_argument("wake_id")
-        p.add_argument("review_id")
-        p.add_argument("old_origin")
-        p.add_argument("--source-quiescent", action="store_true", required=True)
-        p.add_argument("--recover-unregistered", action="store_true")
-        opts = p.parse_args(argv[1:])
-        return rebind_verdict(opts.wake_id, opts.review_id, opts.old_origin, opts.recover_unregistered)
-    p = argparse.ArgumentParser(prog="agent-wake", description=__doc__,
+    p = argparse.ArgumentParser(prog="vagus", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("trigger", choices=(*TRIGGERS, *trigger_aliases()))
     p.add_argument("args", nargs="*")
@@ -1530,4 +1148,4 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1:])
     except (Unreachable, Conflict) as error:
-        raise SystemExit(f"agent-wake: {error}") from None
+        raise SystemExit(f"vagus: {error}") from None
