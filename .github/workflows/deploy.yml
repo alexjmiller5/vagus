@@ -19,11 +19,11 @@ jobs:
     env:
       OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - uses: 1Password/install-cli-action@v4
       # Names on purpose: op-project-bootstrap parses these refs to create the vault and items.
-      - uses: 1password/load-secrets-action@v2
+      - uses: 1password/load-secrets-action@v5
         with:
           export-env: true
         env:
