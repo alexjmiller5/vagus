@@ -1,5 +1,5 @@
 {
-  description = "Durable wake notifications for coding agents";
+  description = "Durable wakes and time rules for coding agents";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs = { self, nixpkgs, ... }:

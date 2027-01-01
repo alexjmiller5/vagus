@@ -101,4 +101,4 @@ Claude and Pi wakes can only be armed inside a Rex pane (`REX_BLOCK`); Codex wak
 - `VAGUS_ZONE_COMMAND` is a JSON argument array whose first output line is the time zone of rules that name none.
 - `VAGUS_STATE_DIR` replaces the state directory.
 
-Run `just test` for the Python, Pi and service suites.
+Run `just test` for the Python and Pi suites.

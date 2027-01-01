@@ -18,7 +18,7 @@ stdenvNoCC.mkDerivation {
     runHook postInstall
   '';
   meta = {
-    description = "Durable wake notifications for coding agents";
+    description = "Durable wakes and time rules for coding agents";
     platforms = lib.platforms.unix;
     mainProgram = "vagus";
   };
