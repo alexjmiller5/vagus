@@ -308,7 +308,7 @@ def label(job_id):
 def target(job):
     if job.get("agent") == "codex":
         return f"Codex thread {job['agent_session']}"
-    return f"{job['agent'].title()} session {job['agent_session']}"
+    return f"{(job.get('agent') or 'unknown').title()} session {job['agent_session']}"
 
 
 def submit(job_file):

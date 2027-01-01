@@ -290,6 +290,13 @@ class AxonTests(Base):
             aw.main(["ack", path.stem])
         self.assertEqual(json.loads(out.getvalue().splitlines()[0])["wakes"][0]["mode"], "rex-claude")
 
+    def test_a_leftover_record_without_an_agent_does_not_break_the_list(self):
+        self.state.mkdir(exist_ok=True)
+        (self.state / "0ebda523.json").write_text(json.dumps(self.job("cmd", ["true"]) | {"id": "0ebda523", "agent": None}))
+        with redirect_stdout(io.StringIO()) as out:
+            aw.main(["status"])
+        self.assertIn("0ebda523", out.getvalue())
+
     def test_the_moved_commands_are_gone(self):
         for argv in (["deliver", "claude", "x", "--key", "k", "--say", "s"], ["register-pi"], ["message", "x"],
                      ["rex-hook", "claude", "stop"], ["verdict", "review-42"], ["publish-hook"],
