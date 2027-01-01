@@ -4,7 +4,9 @@ Arm a wake when a coding agent is blocked. The local worker saves the wait, chec
 
 Install with Nix or import `homeManagerModules.default` and set `services.vagus.enable = true`. Home Manager starts a supervised login worker on macOS. On other systems, supervise `vagus worker` as a user service. Sign in through the native CLI for any integration you use, such as Codex or `gh`.
 
-Vagus needs Axon's `axon` command on the `PATH` of the worker and of the agents: Axon owns putting text into a conversation and managing its Rex tab.
+Vagus also runs time rules kept in Soma: at a set time, or when a task reaches its due date, it asks Axon to tell the task's agent or start one. See [Rules](#rules).
+
+Vagus needs Axon's `axon` command on the `PATH` of the worker and of the agents: Axon owns putting text into a conversation, starting agents and managing Rex tabs.
 
 ```sh
 vagus cmd 'test -f /tmp/example-ready' --say 'Continue the import'
@@ -46,12 +48,35 @@ Create the table once with `vagus create-table`, let Soma sync it, then set for 
 
 A worker that starts with the command set moves the wakes saved in this Mac's files into Soma and keeps the files in `migrated/` under the state directory. `vagus migrate` does the same by hand.
 
+## Rules
+
+A rule is an Active row of Soma's `triggers` table whose `source` is `schedule` or `due-date`. Vagus only senses the time; every result goes to `axon route`. Editing a rule is editing its row, and needs `VAGUS_SOMA_COMMAND`.
+
+The row's `filter` is a list of words separated by spaces, in any order:
+
+| Word | Meaning |
+| --- | --- |
+| `HH:MM` | the local time of day (required) |
+| `mon,wed,fri` | weekdays, any of `mon` `tue` `wed` `thu` `fri` `sat` `sun`; the default is every day (`schedule` only) |
+| `Area/City` | an IANA time zone |
+| `YYYY-MM-DD` | the earliest due date the rule handles (required for `due-date`, ignored by `schedule`) |
+
+Any other word makes the row invalid. A rule without a zone uses the first line printed by `VAGUS_ZONE_COMMAND` when that is set, and otherwise the zone of the Mac that runs the rules. If the zone command fails or prints no valid zone, the rule is held for that pass and the worker logs it.
+
+- `schedule` needs exactly one of `task_id` and `template_id`. At its time on an allowed weekday it runs `axon route TASK_ID --key rule-ROW_ID-OCCURRENCE --say TEXT`, or `axon route --template TEMPLATE_ID ...` to have a task made from the template. `OCCURRENCE` is the time in UTC as `YYYYMMDDTHHMM`. A rule that could not run at its time still fires up to 15 minutes late, then waits for its next time. A time of day that a clock change skips does not fire that day.
+- `due-date` hands over every task that is `To Do` in the `AI` lane, has no `dispatch` and no `agent_sessions`, and whose `due_date` lies between the filter's date and today: `axon route TASK_ID --key due-TASK_ID-DUE_DAY --say TEXT`. Today starts at the rule's `HH:MM`, not at midnight. A `due_date` with a time waits for that time; without an offset it is in the rule's zone. Each task is handed over once for a due date, and again when its due date changes.
+
+A hand-over counts when Axon exits 0; anything else is tried again on the next pass. A row that cannot be used (a bad filter, no target) is logged with its ID and skipped. An ID that starts with a dash is never put on a command line, so such a task or template is not handed over.
+
+`vagus rules` runs one pass and prints a line for each rule that handed something over. A worker runs a pass once a minute when its environment has `VAGUS_RULES=1` and `VAGUS_SOMA_COMMAND`. Set `VAGUS_RULES=1` on one Mac only. What each rule handed over is kept in `rules/` under the state directory of that Mac.
+
 ## Delivery and Rex tabs
 
-Vagus calls Axon through three commands and never the other way round:
+Vagus calls Axon through these commands and never the other way round:
 
 - `axon deliver AGENT SESSION --say TEXT --id WAKE_ID [--cwd DIR] [--resume]` sends a ready wake. Exit 0 marks the wake queued. Exit 75 means the conversation is busy and nothing was sent: the wake stays ready and the worker tries again after 15 and 30 seconds, then once a minute. Exit 4 means the conversation cannot be resumed: see `axon route` below. Any other exit marks the wake uncertain with Axon's reason, and it is never sent again.
 - `axon route --conversation AGENT SESSION --key wake-WAKE_ID --say TEXT` hands over the message of a wake whose conversation is gone: Axon gives it to the open task that lists the conversation, or drops it when there is none. The wake is then `rerouted`. If Axon refuses, for example on a Mac without its daemon, the wake is uncertain.
+- `axon route TASK_ID --key KEY --say TEXT` and `axon route --template TEMPLATE_ID --key KEY --say TEXT` hand over what a rule found: Axon tells the task's agent or starts one, for a template after making the task.
 - `axon waiting AGENT SESSION --source vagus [--kind TRIGGER]... [--keep-open]`, or `--clear`, tells Axon what the conversation still waits on. Vagus sends it on arm, ack, cancel, fire, timeout and transfer, and again for every waiting conversation when the worker starts. If the call fails, Vagus prints one warning line and the wake carries on.
 
 Axon closes a Claude tab that has waited long enough and reopens the conversation when its wake fires. Arm with `--keep-open` to hold the tab. The turn hooks, the Rex tab helpers and the close timer are Axon's and are documented there.
@@ -72,6 +97,8 @@ Claude and Pi wakes can only be armed inside a Rex pane (`REX_BLOCK`); Codex wak
 - `VAGUS_TRIGGER_ALIASES` maps extra trigger names to the built-in ones as a JSON object, such as `{"op-unlock": "unlock"}`.
 - `VAGUS_AXON_COMMAND` is a JSON argument array that runs Axon. The default is `["axon"]`.
 - `VAGUS_REX_OWNER_COMMAND` accepts a JSON argument array for a Rex disk-watch ownership adapter.
+- `VAGUS_RULES` set to `1` makes this Mac's worker run the rules.
+- `VAGUS_ZONE_COMMAND` is a JSON argument array whose first output line is the time zone of rules that name none.
 - `VAGUS_STATE_DIR` replaces the state directory.
 
 Run `just test` for the Python, Pi and service suites.

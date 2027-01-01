@@ -8,6 +8,7 @@
     vagus watch-disk [GiB] [--block REX_BLOCK] [--every SECONDS]
     vagus create-table | migrate
     vagus resume-context
+    vagus rules
 
 Triggers: laptop [host] | unlock | mini-screen | disk [GB] |
 gh-run <owner/repo> <run id> | cmd "<shell command that exits 0 when ready>".
@@ -23,12 +24,21 @@ With VAGUS_SOMA_COMMAND set (a JSON argument list, such as ["soma"]), managed
 wakes are rows of the `wakes` table in Soma in place of files on this Mac: every
 Mac sees one list, and each Mac's worker checks and delivers the wakes of the
 conversations it hosts. `vagus create-table` makes that table, once.
+
+Rules are the Active rows of Soma's `triggers` table whose source is `schedule`
+or `due-date`. Their filter is a local time HH:MM with, in any order, weekdays
+(mon,wed), an IANA time zone and a YYYY-MM-DD date. A schedule rule hands its
+task or template to `axon route` at that time; a due-date rule hands over each
+open, unstarted AI task once its due date is reached, from that date on.
+`vagus rules` runs one pass; a worker with VAGUS_RULES=1 runs one a minute.
+VAGUS_ZONE_COMMAND (a JSON argument list that prints a zone) supplies the zone
+of a rule that names none; without it that is this Mac's zone.
 """
 
 import argparse
 import concurrent.futures
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import fcntl
 import json
 import math
@@ -43,6 +53,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 STATE = Path(os.environ.get("VAGUS_STATE_DIR") or
              Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "vagus")
@@ -764,6 +775,174 @@ def claim(identity):
                 write_record(path, job | {"host": this_host(), "env": wake_env(), "next_check": time.time()})
 
 
+# Rules: Active rows of Soma's `triggers` table with source `schedule` or `due-date`.
+# Vagus only senses the time: every result goes to `axon route`, and what was
+# handed over is kept per rule in STATE/rules.
+ROW_ID = r"[A-Za-z0-9_-]{8,64}"
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+CATCH_UP_SECONDS = 900  # how long after its time a schedule rule may still fire
+DUE_KEPT = 2000  # hand-overs a due-date rule remembers
+RULES = ("SELECT id, source, filter, task_id, template_id FROM triggers WHERE status = 'Active' "
+         "AND deleted_at IS NULL AND source IN ('schedule','due-date')")
+DUE_TASKS = ("SELECT id, due_date FROM tasks WHERE deleted_at IS NULL AND status = 'To Do' AND lane = 'AI' "
+             "AND (dispatch IS NULL OR dispatch = '') AND (agent_sessions IS NULL OR agent_sessions = '') "
+             "AND due_date IS NOT NULL AND due_date != ''")
+
+
+def valid_id(value):
+    """Whether a row, task or template ID may go into a path, a key or a command line."""
+    return isinstance(value, str) and bool(re.fullmatch(ROW_ID, value))
+
+
+def usable_argument(value):
+    """An ID that a command line takes as a value: one with a leading dash would be read as an option."""
+    return valid_id(value) and not value.startswith("-")
+
+
+def zone_named(name):
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        raise ValueError(f"{name!r} is not a time zone") from None
+
+
+def parse_filter(text):
+    """((hour, minute), weekdays or None, zone or None, date or None); ValueError when invalid."""
+    at = days = zone = since = None
+    for token in (text or "").split():
+        if at is None and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", token):
+            at = (int(token[:2]), int(token[3:]))
+        elif since is None and re.fullmatch(r"\d{4}-\d\d-\d\d", token):
+            since = date.fromisoformat(token)
+        elif zone is None and "/" in token:
+            zone = zone_named(token)
+        elif days is None and all(day in DAYS for day in token.lower().split(",")):
+            days = {DAYS.index(day) for day in token.lower().split(",")}
+        else:
+            raise ValueError(f"filter token {token!r} is not understood")
+    if at is None:
+        raise ValueError("the filter has no HH:MM time")
+    return at, days, zone, since
+
+
+def command_zone():
+    """The zone VAGUS_ZONE_COMMAND prints. A failure holds the rule: the host's zone is never a stand-in."""
+    try:
+        result = subprocess.run(json.loads(os.environ["VAGUS_ZONE_COMMAND"]), capture_output=True, text=True, timeout=15)
+        if result.returncode == 0:
+            return zone_named((result.stdout.splitlines() or [""])[0].strip())
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    raise ValueError("held, the zone command gave no time zone")
+
+
+# A zone of None is the host's own.
+def wall(at, zone):
+    return datetime.fromtimestamp(at, zone).replace(tzinfo=None)
+
+
+def instant(naive, zone):
+    return naive.replace(tzinfo=zone).timestamp()
+
+
+def axon_route(target, key, text):
+    argv = [*json.loads(os.environ.get(AXON) or '["axon"]'), "route", *target, "--key", key, f"--say={text}"]
+    try:
+        accepted = subprocess.run(argv, capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        accepted = False
+    if not accepted:
+        print(f"vagus: Axon did not accept {key}", file=sys.stderr, flush=True)
+    return accepted
+
+
+def run_rule(row, now):
+    """Hand over what one rule has due; the line to print when it did. ValueError: the row is skipped."""
+    rule = row["id"]
+    (hour, minute), days, zone, since = parse_filter(row["filter"])
+    zone = zone or (command_zone() if os.environ.get("VAGUS_ZONE_COMMAND") else None)
+    path = STATE / "rules" / f"{rule}.json"
+    state = read_file(path) or {}
+    local = wall(now, zone)
+    if row["source"] == "schedule":
+        task, template = row["task_id"] or None, row["template_id"] or None
+        if (task is None) == (template is None) or not usable_argument(task or template):
+            raise ValueError("it needs exactly one usable task_id or template_id")
+        for day in (local.date(), local.date() - timedelta(days=1)):
+            naive = datetime(day.year, day.month, day.day, hour, minute)
+            at = instant(naive, zone)
+            stamp = datetime.fromtimestamp(at, timezone.utc).strftime("%Y%m%dT%H%M")
+            if ((days is None or day.weekday() in days)
+                    and wall(at, zone) == naive  # a time the clock change skips maps elsewhere
+                    and 0 <= now - at <= CATCH_UP_SECONDS and state.get("fired") != stamp
+                    and axon_route([task] if task else ["--template", template], f"rule-{rule}-{stamp}",
+                                   f"vagus: schedule trigger {rule} fired. Follow this task's notes.")):
+                write_file(path, {"fired": stamp})
+                return f"{rule}: schedule fired for {'task ' + task if task else 'template ' + template}"
+        return None
+    if since is None:
+        raise ValueError("a due-date filter needs a YYYY-MM-DD date")
+    today = local.date() - timedelta(days=(local.hour, local.minute) < (hour, minute))
+    done, sent = state.get("done") or {}, []
+    for task in soma_sql(DUE_TASKS):
+        due = task["due_date"]
+        try:
+            if re.fullmatch(r"\d{4}-\d\d-\d\d", due):
+                day, at = date.fromisoformat(due), None
+            else:
+                moment = datetime.fromisoformat(due)
+                at = moment.timestamp() if moment.tzinfo else instant(moment, zone)
+                day = wall(at, zone).date()
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if (usable_argument(task["id"]) and since <= day <= today and (at is None or now >= at)
+                and done.get(task["id"]) != due
+                and axon_route([task["id"]], f"due-{task['id']}-{day}",
+                               f"vagus: this task reached its due date (trigger {rule}).")):
+            done.pop(task["id"], None)
+            done[task["id"]] = due  # newest last
+            for old in list(done)[:-DUE_KEPT]:
+                del done[old]
+            write_file(path, {"done": done})
+            sent.append(task["id"])
+    return f"{rule}: due-date handed over {' '.join(sent)}" if sent else None
+
+
+def run_rules(now):
+    """One pass over every rule: the lines to print, one for each rule that handed something over."""
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (STATE / "rules").mkdir(mode=0o700, exist_ok=True)
+    lines = []
+    with (STATE / "rules" / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # the worker and `vagus rules` never hand over at once
+        for row in soma_sql(RULES):
+            try:
+                if not valid_id(row["id"]):
+                    raise ValueError("its id is not usable")
+                line = run_rule(row, now)
+                if line:
+                    lines.append(line)
+            except Exception as error:  # one bad row never stops the others
+                print(f"vagus: rule {str(row['id'])[:64]} skipped: {error}", file=sys.stderr, flush=True)
+    return lines
+
+
+def rules_due(marks, now):
+    """Whether this worker runs a rules pass now: only where VAGUS_RULES=1, at most once a minute."""
+    if os.environ.get("VAGUS_RULES") != "1" or not soma() or now - marks.get("rules", -math.inf) < 60:
+        return False
+    marks["rules"] = now
+    return True
+
+
+def rules_pass(now):
+    try:
+        for line in run_rules(now):
+            print(line, flush=True)
+    except Exception as error:
+        print(f"vagus: rules pass failed: {error}", file=sys.stderr, flush=True)
+
+
 def rex_json(*args, env=None):
     result = subprocess.run(["rex", "--autostart=false", "--timeout=2s", *args],
                             capture_output=True, text=True, timeout=3, check=True, env=env)
@@ -910,6 +1089,7 @@ def worker(once=False):
         last_heartbeat = 0
         last_pruned = 0
         running, seen = {}, {}
+        rules = None
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
             while True:
                 now = time.time()
@@ -939,6 +1119,8 @@ def worker(once=False):
                             except Unreachable:
                                 pass
                         marks["listed"] = 0
+                if (rules is None or rules.done()) and rules_due(marks, now):
+                    rules = executor.submit(rules_pass, now)
                 due = due_jobs(now, seen)
                 if soma():
                     try:
@@ -951,7 +1133,7 @@ def worker(once=False):
                 for _, path in due[:12 - len(running)]:
                     running[path] = executor.submit(advance, path, now)
                 if once:
-                    for future in running.values():
+                    for future in [*running.values(), *([rules] if rules else [])]:
                         future.result()
                     return
                 time.sleep(1)
@@ -1167,6 +1349,12 @@ def command(argv):
         if not soma():
             parser.error("set VAGUS_SOMA_COMMAND first")
         create_table()
+    elif name == "rules":
+        parser.parse_args(args)
+        if not soma():
+            parser.error("set VAGUS_SOMA_COMMAND first")
+        for line in run_rules(time.time()):
+            print(line)
     elif name == "resume-context":
         parser.parse_args(args)
         context = resume_context(verified_identity())
@@ -1178,7 +1366,7 @@ def main(argv):
     if argv[:1] == ["run"]:
         return run_job(argv[1])
     if argv and argv[0] in ("worker", "status", "list", "doctor", "ack", "transfer", "migrate", "create-table",
-                             "resume-context"):
+                             "resume-context", "rules"):
         return command(argv)
     if argv[:1] == ["cancel"]:
         parser = argparse.ArgumentParser(prog="vagus cancel")
